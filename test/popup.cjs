@@ -52,6 +52,7 @@ function state(overrides = {}) {
         tabs:{query:async()=>[{id:7}],reload:async()=>{},sendMessage:async(_id,message)=>{
           window.__messages.push(structuredClone(message));
           if(message.type==='fv-preview') {
+            if(window.__unready){window.__unready=false;return null;}
             const c=document.createElement('canvas'); c.width=368; c.height=147;
             const ctx=c.getContext('2d');
             ctx.fillStyle='#194972';ctx.fillRect(0,0,c.width,c.height);
@@ -209,6 +210,10 @@ function state(overrides = {}) {
     await page.locator('[data-mode="native"]').click();
     await page.locator('#preview').waitFor({state:'hidden'});
     assert.equal(await page.locator('#previewOriginal').getAttribute('src'),null);
+    await page.evaluate(()=>{window.__unready=true;window.__mockState.feed.id++;});
+    await page.locator('[data-mode="ravu"]').click();
+    await page.locator('#preview').waitFor({state:'visible',timeout:4500});
+    assert.equal((await inspect()).requests,3,'one transient missing frame recovers on the next poll');
     assert.deepEqual(errors,[],'popup has no unhandled browser errors');
     console.log(JSON.stringify({result:'PASS',browser:await browser.version(),headless:true,
       fixture:'Synthetic popup status and extension APIs; no video, GPU speed or live-site validation',

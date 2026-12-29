@@ -2,7 +2,7 @@
 // crop crosses the extension message channel per selection. No live readback.
 "use strict";
 globalThis.VEPreview = (() => {
-  let pending, renderer, sample, selection, token = 0;
+  let pending, renderer, sample, selection, token = 0, retryCount = 0, activeId;
   const get = id => document.getElementById(id);
   async function asset(file, format) {
     const r = await fetch((globalThis.browser ?? globalThis.chrome).runtime.getURL(file));
@@ -111,6 +111,7 @@ globalThis.VEPreview = (() => {
     const {settings,feed}=state;
     if (!feed?.id || !state.visible || !state.hasVisibleVideo || state.status!=="ok" ||
         !["ravu","rcas"].includes(settings.mode)) { clear();return; }
+    if (activeId!==feed.id) { activeId=feed.id;retryCount=0; }
     const key=[feed.id,settings.mode,settings.strength,settings.protectNoise].join("/");
     if (selection===key) return;
     if (sample?.id!==feed.id) clear();
@@ -120,7 +121,13 @@ globalThis.VEPreview = (() => {
       if (!sample) {
         const frame=await request();
         if (job!==token) return;
-        if (frame?.session!==feed.id || !frame.original?.startsWith("data:image/png;base64,")) return;
+        if (frame?.session!==feed.id || !frame.original?.startsWith("data:image/png;base64,")) {
+          // A decoder may still be between frames when the popup opens.
+          // Retry on the next status poll, never continuously on protected video.
+          if (retryCount++ < 2) selection=null;
+          return;
+        }
+        retryCount=0;
         const image=new Image();image.src=frame.original;await image.decode();
         if (job!==token) return;
         sample={image,id:feed.id};

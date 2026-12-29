@@ -183,13 +183,14 @@ async function until(action,predicate,timeout=60000){
   assert.equal(ready.fi.presentationBackend,'webgpu','the real add-on must use continuous GPU presentation');
   assert.equal(ready.fi.neural.captureMode,'snapshot','the installed package uses GPU-owned video snapshots');
   assert.equal(ready.fi.profile,profile,'the installed package uses the requested FI profile');
-  const preview=await helper.evaluate(async tabId=>{
+  await page.bringToFront();
+  const preview=await until(()=>helper.evaluate(async tabId=>{
    const api=globalThis.browser??globalThis.chrome;
    const sample=await api.tabs.sendMessage(tabId,{type:'fv-preview'},{frameId:0});
    if(!sample)return null;
    const image=new Image();image.src=sample.original;await image.decode();
    return {id:sample.session,width:image.naturalWidth,height:image.naturalHeight};
-  },tabId);
+  },tabId),frame=>!!frame,5000);
   assert.deepEqual(preview,{id:ready.feed.id,width:368,height:147},'the installed extension can request a bounded local preview');
   assert.equal(ready.fi.apiFallbackReason,'');assert.equal(ready.fi.fallbackReason,'');
   await wait(1500);await page.evaluate(()=>{health.phase='steady';});const samples=[];
