@@ -68,7 +68,12 @@ const FILTER=U+SOURCE+`@group(0) @binding(2) var classification:texture_2d<f32>;
 }`;
 const COMPOSE=U+SOURCE+COMPARE+`@group(0) @binding(3) var packed:texture_2d<f32>;
 @group(0) @binding(4) var output:texture_storage_2d<rgba8unorm,write>;
-fn fetchRavu(pixel:vec2<i32>)->f32{let p=clamp(pixel,vec2<i32>(0),vec2<i32>(u.sourceSize)*2-1);let pp=p/2;let parity=p-pp*2;return textureLoad(packed,pp,0)[u32(parity.x*2+parity.y)];}
+fn fetchRavu(pixel:vec2<i32>)->f32{
+ let p=clamp(pixel,vec2<i32>(0),vec2<i32>(u.sourceSize)*2-1);
+ let pp=p/2;let parity=p-pp*2;
+ // FILTER flips packed rows, but leaves channel order in source space.
+ return textureLoad(packed,pp,0)[u32(parity.x*2+(1-parity.y))];
+}
 fn sampleRavu(uv:vec2<f32>)->f32{let p=uv*vec2<f32>(u.sourceSize*2u)-0.5;let b=vec2<i32>(floor(p));let f=fract(p);return mix(mix(fetchRavu(b),fetchRavu(b+vec2<i32>(1,0)),f.x),mix(fetchRavu(b+vec2<i32>(0,1)),fetchRavu(b+vec2<i32>(1,1)),f.x),f.y);}
 `+START+`
  var rgb=sampleSource(uv).rgb;
@@ -158,8 +163,28 @@ class Compositor{
   await this.wait();
  }
  check(){if(this.destroyed)throw new Error('WebGPU compositor was destroyed.');if(this.error)throw this.error;}
- align(){const parent=this.base.parentNode;if(parent&&(this.canvas.parentNode!==parent||this.base.nextSibling!==this.canvas))parent.insertBefore(this.canvas,this.base.nextSibling);const style=this.canvas.style;style.cssText=this.base.style.cssText;style.pointerEvents='none';style.opacity='1';style.visibility=this.visible?(this.base.style.visibility||'visible'):'hidden';}
- setVisible(value){this.visible=!!value&&!this.destroyed;this.base.style.opacity=this.visible?'0':this.originalOpacity;this.align();}
+ align(){
+  const parent=this.base.parentNode;
+  if(parent&&(this.canvas.parentNode!==parent||this.base.nextSibling!==this.canvas))parent.insertBefore(this.canvas,this.base.nextSibling);
+  const style=this.canvas.style,base=this.base.style;
+  // The base is transparent while this canvas is visible, so the two
+  // serialized styles intentionally differ. Compare each to its own cache.
+  if(this.baseCSS!==base.cssText||this.appliedCSS!==style.cssText){
+   if(style.cssText!==base.cssText)style.cssText=base.cssText;
+   this.baseCSS=base.cssText;
+  }
+  const visibility=this.visible?(base.visibility||'visible'):'hidden';
+  if(style.pointerEvents!=='none')style.pointerEvents='none';
+  if(style.opacity!=='1')style.opacity='1';
+  if(style.visibility!==visibility)style.visibility=visibility;
+  this.appliedCSS=style.cssText;
+ }
+ setVisible(value){
+  this.visible=!!value&&!this.destroyed;
+  const opacity=this.visible?'0':this.originalOpacity;
+  if(this.base.style.opacity!==opacity)this.base.style.opacity=opacity;
+  this.align();
+ }
  texture(w,h,format,usage){const bytes=w*h*(format==='rgba16float'?8:4);if(this.memoryBytes+bytes>LIMIT)throw new Error('WebGPU compositor texture budget exceeded.');const texture=this.device.createTexture({size:[w,h],format,usage});this.textureBytes.set(texture,bytes);this.memoryBytes+=bytes;return texture;}
  release(texture){if(texture&&this.textureBytes.has(texture)){texture.destroy();this.memoryBytes-=this.textureBytes.get(texture);this.textureBytes.delete(texture);if(this.output===texture)this.output=null;}}
  freeShape(shape){for(const texture of shape.textures)this.release(texture);}
@@ -247,7 +272,7 @@ class Compositor{
   if(this.canvas.width!==ow||this.canvas.height!==oh){this.canvas.width=ow;this.canvas.height=oh;}
   const current=this.context.getCurrentTexture(),pass=encoder.beginRenderPass({colorAttachments:[{view:current.createView(),loadOp:'clear',clearValue:{r:0,g:0,b:0,a:1},storeOp:'store'}]});
   pass.setPipeline(this.blit);pass.setBindGroup(0,this.device.createBindGroup({layout:this.blit.getBindGroupLayout(0),entries:[{binding:0,resource:shape.output.createView()}]}));pass.draw(3);pass.end();
-  this.submit(encoder,slot,shape);this.output=shape.output;this.align();return true;
+  this.lastRenderFence=this.submit(encoder,slot,shape);this.output=shape.output;this.align();return true;
  }
  snapshot(texture,w,h,index){this.check();this.dimensions(w,h);if(index!==0&&index!==1)throw new Error('Compositor snapshot slot must be 0 or 1.');if(this.pending.size>=MAX_PENDING)return null;
   if(texture.format&&texture.format!=='rgba8unorm')throw new Error('Compositor snapshots require RGBA8 textures.');let slot=this.snapshots[index];

@@ -19,7 +19,9 @@ async function load(){
  if(cached)return cached;if(loading)return loading;
  const generation=revision; const task=(async()=>{
   let installed=false;
-  try{installed=(await call('ve-model-status')).installed;}
+  // Store packages have bundled weights and no background service. Skip
+  // the otherwise guaranteed failed request and its 400 ms wake-up retry.
+  try{if(root.VE_BUILD?.personal!==false)installed=(await call('ve-model-status')).installed;}
   catch{
    // Background unavailable (still waking, or absent): bundled weights do not
    // need it. models/ifrnet.bin is web-accessible for exactly this path.

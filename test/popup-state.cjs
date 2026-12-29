@@ -170,8 +170,15 @@ async function harness(initial=state(), store=false) {
   h.node('protectNoise').checked=true;h.node('protectNoise').dispatch('change');await h.settle();
   assert.deepEqual(h.writes.at(-1),{protectNoise:true},'noise preference is explicitly persisted without changing profile or strength');
   assert.equal(h.state.settings.strength,100);
-  h.chip('modeChips','mode','off').click();await h.settle();
-  assert.deepEqual(h.writes.at(-1),{mode:'off',fiInfra:false});
+  h.node('powerButton').click();await h.settle();
+  assert.equal(h.writes.at(-1).mode,'off');
+  assert.equal(h.writes.at(-1).resumeMode,'ravu');
+  const scoped=await harness(state({scope:'site',site:'example.com',metrics:{latePct:98}}));
+  assert.equal(scoped.node('health').textContent,'Good','late callbacks alone are not dropped frames');
+  scoped.node('compare').checked=true;scoped.node('compare').dispatch('change');await scoped.settle();
+  assert.equal(scoped.writes.length,0,'comparison stays transient');
+  scoped.chip('modeChips','mode','rcas').click();await scoped.settle();
+  assert.deepEqual(scoped.writes.at(-1),{'site:example.com':{mode:'rcas'}},'site edits never overwrite global settings');
 
   h.render(state());
   const save=deferred();h.saveGate=save.promise;

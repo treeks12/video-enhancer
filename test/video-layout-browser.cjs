@@ -112,7 +112,7 @@ function compare(nativeBytes,overlayBytes){
   await page.evaluate(()=>{video.style.objectFit='contain';video.style.objectPosition='50% 50%';scrollTo(0,60);});await check('scroll');
   await page.evaluate(()=>fixtureInteraction('smooth'));
   await page.mouse.move(300,300);await page.mouse.wheel({deltaY:30});await page.mouse.move(10,10);
-  await page.waitForFunction(()=>getComputedStyle(document.querySelector('#fv-enhancer-canvas')).visibility!=='visible',{timeout:3000});
+  assert.equal(await page.evaluate(()=>getComputedStyle(document.querySelector('#fv-enhancer-canvas')).visibility),'visible');
   await page.waitForFunction(()=>getComputedStyle(document.querySelector('#fv-enhancer-canvas')).visibility==='visible',{timeout:5000});
   await check('smooth-scroll-return');await page.evaluate(()=>fixtureInteraction('quality'));
   await page.evaluate(()=>{player.style.transformOrigin='top left';player.style.transform='scale(0.8, 1.15)';});await check('scaled-parent');

@@ -2,10 +2,22 @@
 
 Make video look smoother and sharper directly in your browser. Video Enhancer can generate an intermediate frame between source frames for **up to 2× the displayed frame rate**, while local WebGL/WebGPU processing improves detail and perceived clarity.
 
-- **Sharper image:** choose Original, FSR1, or RAVU-lite with adjustable RCAS sharpening.
+- **Sharper image:** select Light (FSR1) or Detail (RAVU-lite) and adjust sharpness. Choose Original to use motion interpolation alone.
 - **Smoother motion:** GPU frame interpolation with a stable buffered presentation clock.
 - **Local and private:** frames stay in the browser; no video upload, telemetry, or remote processing.
 - **Simple:** install the extension, open a video, and enable the controls from the popup.
+
+## Using the controls
+
+Open the popup on a video and select **Light** or **Detail**. Drag the divider to compare the same still with and without processing. The preview shows a central crop processed at 2× for inspection. Playback uses the actual player dimensions. If the browser blocks video readback, the controls remain available without a preview.
+
+Use the power button to turn effects off and restore your previous mode. Turn on **Frame interpolation** to see measured source and output rates. The settings button opens the engine, motion quality, render scale and diagnostics. The popup supports English and Brazilian Portuguese.
+
+Settings apply across tabs by default. Choose the current site under **Apply to** to keep a separate profile for that hostname in local extension storage. Choosing **All sites** removes the override and restores the shared settings. Comparison, outline and motion debug views are temporary.
+
+The preview stays in memory while the popup is open. Diagnostic exports contain settings and performance counters, including recent frame gaps and inference results over a rolling 15-second window. They exclude preview pixels and media URLs.
+
+## Playback architecture
 
 Feed navigation is handled as a continuous compositor. Each video source gets
 its own session, stale frame callbacks and neural results are rejected when a

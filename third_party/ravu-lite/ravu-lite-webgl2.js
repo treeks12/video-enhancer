@@ -134,7 +134,9 @@ float fetchRavu(ivec2 logicalPixel) {
   logicalPixel = clamp(logicalPixel, ivec2(0), logicalSize - 1);
   ivec2 packedPixel = logicalPixel / 2;
   ivec2 parity = logicalPixel - packedPixel * 2;
-  int index = parity.x * 2 + parity.y;
+  // The filter pass flips Y between source and packed rows. Its four
+  // channels still follow source-space order within each 2x2 block.
+  int index = parity.x * 2 + (1 - parity.y);
   return componentAt(texelFetch(u_packed, packedPixel, 0), index);
 }
 

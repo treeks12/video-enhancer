@@ -39,3 +39,13 @@ manager.retire('feed removed');
 assert.equal(manager.active, null);
 assert.equal(forced.active, false);
 console.log('PASS: 200 rapid feed transitions, reused-node source changes, replacement nodes and stale-session rejection');
+
+assert.equal(previous.video, null);
+assert.equal(forced.key, '');
+const stats = new (require('../feed-session.js').PresentationStats)();
+stats.add('original',null,100);stats.add('interpolated',null,108);
+stats.add('original',null,118);stats.add('ready',8,120);
+assert.equal(stats.report(130).gapP95,10);
+assert.equal(stats.report(130).inferenceP95,8);
+assert.equal(stats.report(15200).maxGap,null);
+assert.equal(stats.report(15200).original,0);

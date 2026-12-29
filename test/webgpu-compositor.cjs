@@ -8,9 +8,10 @@ global.GPUShaderStage={COMPUTE:4,FRAGMENT:2};
 Object.defineProperty(global,'navigator',{configurable:true,value:{gpu:{getPreferredCanvasFormat:()=> 'bgra8unorm'}}});
 function surface(width=64,height=32){
  let base;
+ const styleFor=(initial={})=>{const values={...initial};let writes=0;const style={get writes(){return writes;}};for(const key of ['cssText','pointerEvents','opacity','visibility'])Object.defineProperty(style,key,{get(){return values[key]??'';},set(value){writes++;values[key]=String(value);}});return style;};
  const makeParent=()=>({children:[],insertBefore(node,before){if(node.parentNode){const index=node.parentNode.children.indexOf(node);if(index>=0)node.parentNode.children.splice(index,1);}let index=before?this.children.indexOf(before):-1;if(index<0)index=this.children.length;this.children.splice(index,0,node);node.parentNode=this;if(node!==base&&!nodes.includes(node))nodes.push(node);}});
  const nodes=[],document={createElement:()=>({
-  width:300,height:150,style:{cssText:''},setAttribute(){},remove(){if(this.parentNode){const index=this.parentNode.children.indexOf(this);if(index>=0)this.parentNode.children.splice(index,1);this.parentNode=null;}const index=nodes.indexOf(this);if(index>=0)nodes.splice(index,1);},
+  width:300,height:150,style:styleFor(),setAttribute(){},remove(){if(this.parentNode){const index=this.parentNode.children.indexOf(this);if(index>=0)this.parentNode.children.splice(index,1);this.parentNode=null;}const index=nodes.indexOf(this);if(index>=0)nodes.splice(index,1);},
   getContext(){return this.context={
    configure(config){this.config=config;assert.equal(config.alphaMode,'premultiplied');},unconfigure(){this.stopped=true;},
    getCurrentTexture(){return {createView(){return {canvas:true};}};}
@@ -43,6 +44,9 @@ function expectedHalfLut(values){const bits=new Uint32Array(values.buffer,values
 (async()=>{
  let {device,dom,compositor:c}=await create();
  assert.equal(c.ready,true);assert.deepEqual(c.supportedAlgorithms,['native','rcas','ravu']);assert.equal(dom.nodes.length,1);assert.equal(c.canvas.style.visibility,'hidden');assert.equal(c.format,'bgra8unorm');
+ let styleWrites=c.canvas.style.writes;c.align();c.align();assert.equal(c.canvas.style.writes,styleWrites,'unchanged aligns do not write canvas styles');
+ c.canvas.style.pointerEvents='auto';styleWrites=c.canvas.style.writes;c.align();assert.equal(c.canvas.style.pointerEvents,'none');assert.equal(c.canvas.style.writes,styleWrites+1,'external canvas style changes are corrected');
+ dom.base.style.cssText+='z-index:2;';c.align();assert.equal(c.canvas.style.cssText,dom.base.style.cssText,'base cssText changes propagate');
  assert.equal(c.canRenderDimensions(1280,720,1920,1080),true);assert.equal(c.canRenderDimensions(2560,1440,2560,1440),false);assert.equal(c.canRenderDimensions(3840,2160,3840,2160),false);assert.equal(c.canRenderDimensions(1920,1080,3840,2160),false);assert.equal(c.canRenderDimensions(0,24,64,48),false);
  dom.base.width=2560;dom.base.height=1440;const beforeCapacity=device.resources.length;assert.equal(c.render({external:{}},2560,1440,{algorithm:'ravu',strength:1,compare:true}),false);assert.equal(c.lastSkipReason,'capacity');assert.equal(device.resources.length,beforeCapacity,'permanently impossible shapes are rejected before allocating');dom.base.width=64;dom.base.height=32;
  assert.deepEqual(Array.from(device.uploads[0].data.slice(0,4)),[0x3c00,0xb800,1,0x3c00],'LUT binary16 rounding matches GL RGBA16F, including tie-to-even');
@@ -80,7 +84,7 @@ function expectedHalfLut(values){const bits=new Uint32Array(values.buffer,values
  await countedCompositor.destroy();
  assertHalfUpload(offsetActual,offsetExpected,'nonzero-byteOffset LUT upload');
  const input=device.createTexture({size:[64,32],format:'rgba8unorm',usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_SRC});
- c.setVisible(true);assert.equal(dom.base.style.opacity,'0');assert.equal(c.canvas.style.visibility,'visible');
+ c.setVisible(true);assert.equal(dom.base.style.opacity,'0');assert.equal(c.canvas.style.visibility,'visible');styleWrites=c.canvas.style.writes;c.setVisible(true);assert.equal(c.canvas.style.writes,styleWrites,'unchanged visibility requests do not write canvas styles');
  const oldParent=dom.base.parentNode,newParent=dom.makeParent();newParent.insertBefore(dom.base,null);c.align();assert.equal(c.canvas.parentNode,newParent,'overlay follows the base to another feed/player');assert.equal(dom.base.nextSibling,c.canvas);assert.equal(oldParent.children.length,0);assert.equal(dom.nodes.length,1,'reparenting moves the existing canvas');
  assert.equal(c.render({texture:input},64,32,{algorithm:'ravu',strength:.6,compare:true,comparisonSource:{external:{frame:'retained'}}}),true);
  let command=device.submissions.at(-1);assert.equal(command.stages.filter(stage=>!stage.render).length,4,'copy two endpoints, classify and filter');assert.equal(command.stages.filter(stage=>stage.render).length,3,'compose and RCAS preserve raster interpolation/UNORM conversion before canvas blit');

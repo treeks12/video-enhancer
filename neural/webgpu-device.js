@@ -173,9 +173,16 @@ const configure=settings=>{
 };
 // Only requested FI creates a device. No model, textures or inference
 // are allocated here, and no additional extension permissions are needed.
-ext.storage.local.get({mode:'off',fiEngine:'ifrnet',fiInfra:false}).then(configure).catch(()=>{});
+const siteKey='site:'+(root.location?.hostname||'');
+let revision=0;
+function loadProfile(){
+ const id=++revision;
+ ext.storage.local.get({mode:'off',fiEngine:'ifrnet',fiInfra:false,[siteKey]:null}).then(values=>{
+  if(id===revision&&!disposed)configure({...values,...values[siteKey]});
+ }).catch(()=>{});
+}
+loadProfile();
 ext.storage.onChanged?.addListener((changes,area)=>{
- if(area!=='local'||(!changes.mode&&!changes.fiEngine&&!changes.fiInfra))return;
- ext.storage.local.get({mode:'off',fiEngine:'ifrnet',fiInfra:false}).then(configure).catch(()=>{});
+ if(area==='local'&&(changes.mode||changes.fiEngine||changes.fiInfra||changes[siteKey]))loadProfile();
 });
 })(globalThis);

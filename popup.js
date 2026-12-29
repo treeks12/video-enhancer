@@ -16,6 +16,11 @@ const allControls = [...modeChips, ...qualityChips, ...interactionChips, ...pres
   strength, outline, compare, protectNoise, fiInfra, fiEngine, fiProfile, fiDebug,
   fiSceneCut, fiHalfLuma, fiBlockMatch, toggle, saveDiagnostics];
 
+const power = $("#powerButton"), scope = $("#scope"), advanced = $("#advanced");
+const pt = /^pt/i.test(ext.i18n?.getUILanguage?.() || "");
+const tr = (english, portuguese) => pt ? portuguese : english;
+const transient = new Set(["compare","outline","fiDebug","fiNeuralRevision","fiModelRevision"]);
+let lastMode = "ravu";
 let tabId;
 let controlsLocked = true;
 let pendingUpdates = 0;
@@ -66,7 +71,7 @@ function setDisabled(chips, disabled) {
   for (const chip of chips) chip.disabled = controlsLocked || disabled;
 }
 function showFeedback(text) {
-  setText($("#feedback"),text);
+  setText($("#feedback"),pt ? globalThis.VEPortuguese?.[text] || text : text);
   $("#feedback").hidden = !text;
 }
 function isPresenting(state) {
@@ -80,8 +85,8 @@ function healthSummary(state) {
   if (!isPresenting(state)) return {text:"—",tone:"off"};
   const m = state.metrics || {};
   if (!finite(m.fps) || number(m.fps) + number(m.midFps) <= 0) return {text:"Measuring",tone:"off"};
-  if (number(m.missedPct) > 8 || number(m.latePct) > 25 || number(m.videoDroppedPct) > 5) return {text:"Overloaded",tone:"warn"};
-  if (number(m.missedPct) > 1 || number(m.latePct) > 10) return {text:"Attention",tone:"warn"};
+  if (number(m.missedPct) > 8 || number(m.videoDroppedPct) > 5) return {text:"Overloaded",tone:"warn"};
+  if (number(m.missedPct) > 1 || number(m.videoDroppedPct) > 1) return {text:"Attention",tone:"warn"};
   return {text:"Good",tone:"ok"};
 }
 
@@ -90,6 +95,18 @@ function renderControls(settings) {
   const renderOn = ["native","rcas","ravu"].includes(mode);
   const spatialOn = ["rcas","ravu"].includes(mode);
   const enabled = settings.fiInfra === true;
+  if (renderOn) lastMode = mode;
+  else if (settings.resumeMode) lastMode = settings.resumeMode;
+  power.disabled = controlsLocked;
+  power.setAttribute("aria-pressed",String(renderOn));
+  power.setAttribute("aria-label",renderOn ? tr("Turn effects off","Desativar efeitos") : tr("Turn effects on","Ativar efeitos"));
+  setText($("#modeName"),mode === "off" ? tr("Off","Desligado") : modeNames[mode]);
+  const sharpRow = strength.closest?.(".sharp-row");
+  if (sharpRow) sharpRow.hidden = !spatialOn;
+  scope.value = currentState?.scope || "global";
+  scope.disabled = controlsLocked || !!pendingUpdates || !currentState?.site;
+  if (scope.options?.length) scope.options[0].textContent = currentState?.site || tr("This site","Este site");
+  reload.hidden = true;
   setPressed(modeChips,"mode",mode);
   setPressed(qualityChips,"quality",settings.quality);
   setPressed(interactionChips,"interaction",settings.interaction);
@@ -101,6 +118,7 @@ function renderControls(settings) {
   strength.disabled = controlsLocked || !spatialOn;
   if (!draggingStrength) strength.value = number(settings.strength,100);
   strengthValue.textContent = `${number(strength.value)}%`;
+  strength.style?.setProperty("--level",strengthValue.textContent);
   strength.setAttribute("aria-valuetext", strengthValue.textContent);
   compare.checked = settings.compare === true;
   compare.disabled = controlsLocked || !renderOn;
@@ -108,7 +126,7 @@ function renderControls(settings) {
   protectNoise.disabled = controlsLocked || !spatialOn;
   outline.checked = settings.outline === true;
   outline.disabled = controlsLocked || !renderOn;
-  fiInfra.checked = enabled;
+  fiInfra.checked = enabled && renderOn;
   fiInfra.disabled = controlsLocked;
   fiEngine.value = settings.fiEngine || "ifrnet";
   fiEngine.disabled = controlsLocked;
@@ -161,6 +179,8 @@ function interpolationSummary(state) {
   }
   const name = engineNames[fi.actualEngine] || engineNames[settings.fiEngine] || "Interpolation";
   const mids = number(fi.midPerSec);
+  if (mids > 0 && mids < Math.max(2,number(fi.realPerSec)*.1))
+    return result("warn","Intermittent interpolation",fixed(mids)+" interpolated frames/s rendered.");
   if (mids > 0) {
     const title = ["ifrnet","neural"].includes(fi.actualEngine) ? `${name} active` :
       fi.actualEngine === "analytic" ? "Analytic interpolation active" : "Interpolation active";
@@ -199,7 +219,7 @@ function renderInterpolation(state) {
   $("#fiHold").textContent = enabled ? `${fixed(fi.sceneCutHold,0)} · ${fi.hasPair ? "ready" : "buffering"}` : "—";
   const neural = fi.neural || fi.analytic;
   $("#fiSample").textContent = enabled ? (neural?.modelSize ? `${neural.modelSize.width}×${neural.modelSize.height} model` : (fi.sample || "—")) : "—";
-  $("#fiNeuralStats").textContent = enabled && neural ? `${milliseconds(neural.p95 ?? neural.ms)} · ${fixed(neural.completed,0)} / ${fixed(neural.late,0)}` : "n/a";
+  $("#fiNeuralStats").textContent = enabled && neural ? `${milliseconds(neural.p95 ?? state.metrics?.recent?.inferenceP95)} · ${fixed(neural.completed,0)} / ${fixed(neural.late,0)}` : "n/a";
   $("#fiCoverage").textContent = enabled && finite(fi.analytic?.coverage) ? `${Math.round(number(fi.analytic.coverage)*100)}% sampled support` : "n/a";
   const metrics = state.metrics || {};
   $("#fiRates").textContent = isPresenting(state) ? `${fixed(fi.realPerSec ?? metrics.fps)} / ${fixed(fi.midPerSec ?? metrics.midFps)} per s` : "—";
@@ -234,6 +254,25 @@ function render(state) {
   detail.textContent = description;
   renderControls(settings);
   renderInterpolation(state);
+  const recent = metrics.recent;
+  setText($("#gapStats"),recent ? [recent.gapP95,recent.gapP99,recent.maxGap].map(n=>fixed(n)).join(" / ")+" ms" : "—");
+  setText($("#jobStats"),recent ? [recent.submitted,recent.ready,recent.expired].join(" / ") : "—");
+  const rate = $("#motionRate");
+  const mids = number(state.fi?.midPerSec ?? metrics.midFps);
+  const real = number(state.fi?.realPerSec ?? metrics.fps);
+  const cadence = number(metrics.videoFps);
+  let line = tr("Off","Desligada");
+  if (settings.fiInfra && settings.mode !== "off") {
+    if (!isPresenting(state)) line = state.videoPaused ? tr("Paused","Em pausa") : tr("Waiting for playback","Aguardando reprodução");
+    else if (state.fi?.backendError) line = tr("Unavailable","Indisponível");
+    else if (settings.fiBlockMatch === false) line = tr("Paused","Em pausa");
+    else if (real && mids > 0) line = Math.round(cadence || real)+" → "+Math.round(real+mids)+" fps";
+    else if (real) line = Math.round(real)+" fps · "+(state.fi?.neural?.lastRun?.reason==="deadline" ? tr("Late","Fora do prazo") : tr("No extra frames","Sem quadros extras"));
+    else line = tr("Preparing…","Preparando…");
+  }
+  setText(rate,line);
+  if (state.status !== "ok" || settings.mode === "off") globalThis.VEPreview?.clear();
+  else if (!advanced.open) globalThis.VEPreview?.update(state,()=>send("fv-preview"));
   const health = healthSummary(state);
   healthEl.textContent = health.text;
   healthEl.dataset.tone = health.tone;
@@ -250,6 +289,9 @@ function render(state) {
   hint.textContent = settings.fiInfra && number(state.fi?.presentationDelayMs) > 0 ?
     `Saved across tabs · ${milliseconds(state.fi.presentationDelayMs)} motion delay.` :
     "Saved settings apply across tabs. Video stays on this device.";
+  if (state.scope === "site") hint.textContent=tr("Settings apply to this site.","Ajustes salvos para este site.");
+  else if (pt) hint.textContent="Ajustes compartilhados entre abas. O vídeo permanece neste dispositivo.";
+  if (pt) translatePopup();
 }
 
 async function send(type, settings) {
@@ -257,6 +299,11 @@ async function send(type, settings) {
 }
 function unavailable() {
   controlsLocked = true;
+  globalThis.VEPreview?.clear();
+  power.disabled = scope.disabled = true;
+  reload.hidden = false;
+  setText($("#motionRate"),tr("Not connected","Sem conexão"));
+  setText($("#modeName"),"—");
   statusChip.dataset.tone = "warn";
   setText(label,"Not connected");
   detail.textContent = "Video Enhancer could not connect to this tab.";
@@ -269,11 +316,13 @@ function unavailable() {
   setText($("#fiStatusTitle"),"Status unavailable");
   $("#fiStatusDetail").textContent = "Reconnect to check the current interpolation state.";
   for (const id of ["sourceFps","fps","fiRates"]) $("#" + id).textContent = "—";
+  if (pt) translatePopup();
 }
 
 // Serialize saves and messages: a slow earlier acknowledgement must never
 // overwrite a newer control change or send an old slider preview after commit.
 function updateSettings(patch, {persist = true} = {}) {
+  const scopedKey = currentState?.scope==="site" && currentState.site ? "site:"+currentState.site : null;
   const revision = ++settingsRevision;
   pendingUpdates++;
   if (currentState) {
@@ -284,7 +333,15 @@ function updateSettings(patch, {persist = true} = {}) {
   const work = settingsQueue.then(async () => {
     let phase = persist ? "save" : "apply";
     try {
-      if (persist) await ext.storage.local.set(patch);
+      if (persist) {
+        const saved = Object.fromEntries(Object.entries(patch).filter(([key])=>!transient.has(key)));
+        if (Object.keys(saved).length) {
+          if (scopedKey) {
+            const stored = await ext.storage.local.get(scopedKey);
+            await ext.storage.local.set({[scopedKey]:{...stored[scopedKey],...saved}});
+          } else await ext.storage.local.set(saved);
+        }
+      }
       phase = "apply";
       const state = await send("fv-settings",patch);
       if (revision === settingsRevision) render(state);
@@ -309,6 +366,47 @@ function updateSettings(patch, {persist = true} = {}) {
   return work;
 }
 
+$("#settingsButton").addEventListener("click",()=>{
+  advanced.open=!advanced.open;
+});
+advanced.addEventListener("toggle",()=>{
+  $("#settingsButton").setAttribute("aria-expanded",String(advanced.open));
+  if (advanced.open) advanced.querySelector("summary").focus();
+  else {
+    $("#settingsButton").focus();
+    if (currentState && !controlsLocked) globalThis.VEPreview?.update(currentState,()=>send("fv-preview"));
+  }
+});
+power.addEventListener("click",()=>{
+  if (!currentState || controlsLocked) return;
+  if (currentState.settings.mode !== "off" && !currentState.visible) {
+    send("fv-toggle").then(render).catch(unavailable); return;
+  }
+  updateSettings(currentState.settings.mode==="off" ? {mode:lastMode} : {mode:"off",resumeMode:lastMode});
+});
+$("#divider").addEventListener("input",event=>{
+  const pos=event.target.valueAsNumber;
+  $("#preview").style.setProperty("--split",pos+"%");
+  event.target.setAttribute("aria-valuetext",pos+"% original");
+  $(".preview-tag.left").hidden=pos<27;
+  $(".preview-tag.right").hidden=pos>62;
+});
+scope.addEventListener("change",()=>{
+  if (!currentState?.site || pendingUpdates) return;
+  const key="site:"+currentState.site;
+  const profile=scope.value==="site" ? Object.fromEntries(Object.entries(currentState.settings).filter(([k])=>!transient.has(k))) : null;
+  settingsRevision++;pendingUpdates++;
+  for(const control of [...allControls,scope,power]) if (control) control.disabled=true;
+  settingsQueue=settingsQueue.then(async()=>{
+    try {
+      if (profile) await ext.storage.local.set({[key]:profile});
+      else await ext.storage.local.remove(key);
+      render(await send("fv-profile",profile));
+    } catch { showFeedback(tr("Could not switch settings. Reopen this panel.","Falha ao mudar o perfil. Reabra o painel.")); }
+    finally {pendingUpdates--;if(currentState&&!controlsLocked)renderControls(currentState.settings);}
+  });
+});
+
 function cancelStrengthPreview() {
   if (strengthPreviewTimer !== null) clearTimeout(strengthPreviewTimer);
   strengthPreviewTimer = null;
@@ -322,7 +420,7 @@ function finishStrengthEdit() {
 }
 for (const chip of modeChips) chip.addEventListener("click",() => {
   const mode = chip.dataset.mode;
-  const patch = mode === "off" && currentState?.settings?.fiInfra ? {mode,fiInfra:false} : {mode};
+  const patch = {mode};
   updateSettings(patch);
 });
 for (const chip of qualityChips) chip.addEventListener("click",() => updateSettings({quality:chip.dataset.quality}));
@@ -333,6 +431,7 @@ strength.addEventListener("input",() => {
   draggingStrength = true;
   strengthDirty = true;
   strengthValue.textContent = `${strength.value}%`;
+  strength.style?.setProperty("--level",strengthValue.textContent);
   strength.setAttribute("aria-valuetext",strengthValue.textContent);
   if (strengthPreviewTimer === null) strengthPreviewTimer = setTimeout(() => {
     strengthPreviewTimer = null;
@@ -394,6 +493,11 @@ function updateModelWarn() {
   setText(warn,text);
 }
 async function refreshModels() {
+  if (globalThis.VE_BUILD?.personal === false) {
+    modelInstalled.ifrnet = true;
+    updateModelWarn();
+    return;
+  }
   try {
     const value = await ext.runtime.sendMessage({type:"ve-model-status"});
     modelInstalled.ifrnet = value?.ok ? !!(value.installed || value.bundled) : null;
@@ -432,7 +536,29 @@ saveDiagnostics.addEventListener("click",async () => {
   } catch { showFeedback("Could not export diagnostics. Reconnect the tab and try again."); }
 });
 
+function translatePopup() {
+  document.documentElement.lang="pt-BR";
+  const dict = globalThis.VEPortuguese;
+  if (!dict) return;
+  const walker=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);
+  for(let node=walker.nextNode();node;node=walker.nextNode()) {
+    const key=node.nodeValue.trim();
+    const value = Object.hasOwn(dict,key) ? dict[key] : key
+      .replace(/^(IFRNet-S) active$/,"$1 ativo")
+      .replace(/^Preparing (IFRNet-S|Analytic Flow|Legacy LK)$/,"Preparando $1")
+      .replace(" interpolated frames/s rendered."," quadros interpolados/s.")
+      .replace(" presentation delay."," de atraso.")
+      .replace(" · measuring playback"," · medindo reprodução")
+      .replace(" frames/s"," quadros/s");
+    if (key!==value) node.nodeValue=node.nodeValue.replace(key,value);
+  }
+  for (const attr of ["aria-label","title"]) for(const el of $$("["+attr+"]")) {
+    const key=el.getAttribute(attr);
+    if(Object.hasOwn(dict,key)) el.setAttribute(attr,dict[key]);
+  }
+}
+if (pt) translatePopup();
 init().catch(unavailable);
 setInterval(refreshState,1000);
 refreshModels();
-setInterval(refreshModels,5000);
+if (globalThis.VE_BUILD?.personal !== false) setInterval(refreshModels,5000);

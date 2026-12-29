@@ -36,6 +36,8 @@ async function until(action,predicate,timeout=60000){
   const movies=new Map();
   const movieFixtures=[['motion','1280x720'],...(feedFixtures?[['portrait','720x1280'],['small','640x360']]:[]),
    ...(mixedFeed?[['square','720x720'],['wide','1280x540']]:[])];
+  const fixtureSizes=new Map(movieFixtures);
+  const selectedFixture=(state,name)=>state?.feed?.active && fixtureSizes.get(name)===state.feed.width+'x'+state.feed.height;
   for(const [name,size] of movieFixtures){
    const movie=path.join(temp,name+'.mp4');
    const encode=cp.spawnSync(process.env.FFMPEG_PATH||'ffmpeg',['-hide_banner','-loglevel','error','-f','lavfi','-i',`testsrc2=size=${size}:rate=60`,
@@ -174,13 +176,21 @@ async function until(action,predicate,timeout=60000){
    console.error('Loading IFRNet while the real installed RAVU pipeline is already playing.');
   }
   const ready=await until(read,state=>state?.status==='ok'&&state.fi?.actualEngine==='ifrnet'&&(state.fi.apiFallbackReason||state.fi.midPerSec>0));
-  if(mixedFeed)assert.ok(ready.feed?.key?.includes('/motion.mp4|'),'mixed-feed initial selection must be the visible motion video');
+  if(mixedFeed)assert.ok(selectedFixture(ready,'motion'),'mixed-feed initial selection must be the visible motion video');
   console.error('Actual content script reports active neural interpolation:',JSON.stringify({backend:ready.fi.backend,presentation:ready.fi.presentationBackend,source:ready.fi.realPerSec,mid:ready.fi.midPerSec}));
   if(!ready.fi.backend.includes('WebGPU'))console.error('Real installed content-script diagnostic:',JSON.stringify(ready));
   assert.match(ready.fi.backend,/WebGPU/,'the actual content-script world must support the preferred backend');
   assert.equal(ready.fi.presentationBackend,'webgpu','the real add-on must use continuous GPU presentation');
   assert.equal(ready.fi.neural.captureMode,'snapshot','the installed package uses GPU-owned video snapshots');
   assert.equal(ready.fi.profile,profile,'the installed package uses the requested FI profile');
+  const preview=await helper.evaluate(async tabId=>{
+   const api=globalThis.browser??globalThis.chrome;
+   const sample=await api.tabs.sendMessage(tabId,{type:'fv-preview'},{frameId:0});
+   if(!sample)return null;
+   const image=new Image();image.src=sample.original;await image.decode();
+   return {id:sample.session,width:image.naturalWidth,height:image.naturalHeight};
+  },tabId);
+  assert.deepEqual(preview,{id:ready.feed.id,width:368,height:147},'the installed extension can request a bounded local preview');
   assert.equal(ready.fi.apiFallbackReason,'');assert.equal(ready.fi.fallbackReason,'');
   await wait(1500);await page.evaluate(()=>{health.phase='steady';});const samples=[];
   for(let i=0;i<5;i++){await wait(1050);const state=await read();samples.push({source:state.fi.realPerSec,mid:state.fi.midPerSec,
@@ -216,11 +226,11 @@ async function until(action,predicate,timeout=60000){
     await page.mouse.wheel({deltaY:40});
     await wait(250);
     await pauseOtherPlayers(name);
-    const selected=await until(read,state=>state?.feed?.key?.includes('/'+name+'.mp4|')&&state.fi?.actualEngine==='ifrnet',15000);
+    const selected=await until(read,state=>selectedFixture(state,name)&&state.fi?.actualEngine==='ifrnet',15000);
     const selectionMs=Date.now()-start;
     await wait(1500);
     const readinessStart=Date.now();
-    const state=await until(read,value=>value?.feed?.key?.includes('/'+name+'.mp4|')&&value.fi?.actualEngine==='ifrnet'&&
+    const state=await until(read,value=>selectedFixture(value,name)&&value.fi?.actualEngine==='ifrnet'&&
      value.fi.realPerSec>=57&&value.fi.midPerSec>0,15000);
     transitions.push({name,selectionMs,settleWaitMs:1500,readinessWaitMs:Date.now()-readinessStart,recoveryMs:Date.now()-start,
      feed:state.feed,source:state.fi.realPerSec,mid:state.fi.midPerSec,backend:state.fi.backend,error:state.fi.backendError,
@@ -241,7 +251,7 @@ async function until(action,predicate,timeout=60000){
      assert.equal(after.feed?.id,before.feed?.id,'CSS-only square resize must preserve feed session id');
      assert.equal(afterSrc.src,beforeSrc.src,'CSS-only square resize must preserve src');
      assert.equal(afterSrc.width,720);assert.equal(afterSrc.height,720);
-     assert.ok(after.feed?.key?.includes('/square.mp4|720x720'),'square source dimensions remain 720x720');
+     assert.ok(selectedFixture(after,'square'),'square source dimensions remain 720x720');
      assert.equal(after.fi?.actualEngine,'ifrnet','CSS-only square resize must preserve IFRNet');
      mixedCases.push({name:'square-css-resize',elapsedMs:Date.now()-resizeStart,feedIdBefore:before.feed?.id,feedIdAfter:after.feed?.id,
       sourceDimensions:`${afterSrc.width}x${afterSrc.height}`,srcPreserved:afterSrc.src===beforeSrc.src,actualEngine:after.fi.actualEngine});
@@ -259,7 +269,7 @@ async function until(action,predicate,timeout=60000){
     await page.mouse.wheel({deltaY:40});await wait(120);
    }
    await wait(250);await pauseOtherPlayers(lastRapidName);await wait(1500);
-   const recovered=await until(read,state=>state?.feed?.key?.includes('/'+lastRapidName+'.mp4|')&&state.status==='ok'&&
+   const recovered=await until(read,state=>selectedFixture(state,lastRapidName)&&state.status==='ok'&&
     state.fi?.actualEngine==='ifrnet'&&state.fi.realPerSec>=57&&state.fi.midPerSec>0,15000);
    transitions.push({name:'rapid final',destination:lastRapidName,source:recovered.fi.realPerSec,mid:recovered.fi.midPerSec,
     backend:recovered.fi.backend,error:recovered.fi.backendError,fallback:recovered.fi.fallbackReason,
@@ -272,7 +282,7 @@ async function until(action,predicate,timeout=60000){
    },{name,replace});
    for(const [index,[name,replace]] of [['portrait',false],['small',true],['motion',false],['portrait',true],['motion',true]].entries()){
     const old=(await read()).feed?.id;await page.evaluate(index=>{health.phase='feed-'+index;},index);const start=Date.now();await change(name,replace);
-    await until(read,state=>state.status==='ok'&&state.feed?.id>old&&state.feed?.key.includes('/'+name+'.mp4|')&&state.fi.actualEngine==='ifrnet');
+    await until(read,state=>state.status==='ok'&&state.feed?.id>old&&selectedFixture(state,name)&&state.fi.actualEngine==='ifrnet');
     await wait(1500);const state=await until(read,state=>state.fi.midPerSec>0&&state.fi.realPerSec>=57);
     transitions.push({name,replace,recoveryMs:Date.now()-start,feed:state.feed,source:state.fi.realPerSec,mid:state.fi.midPerSec,
      backend:state.fi.backend,error:state.fi.backendError,fallback:state.fi.fallbackReason,apiFallback:state.fi.apiFallbackReason});

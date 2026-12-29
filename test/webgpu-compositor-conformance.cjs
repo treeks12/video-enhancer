@@ -41,6 +41,23 @@ async function conformance(shaders){
  function record(label,actual,expected){let max=0,total=0,alpha=0;for(let i=0;i<actual.length;i++){const delta=Math.abs(actual[i]-expected[i]);if(i%4===3)alpha=Math.max(alpha,delta);else{max=Math.max(max,delta);total+=delta;}}const result={label,maxRgbBytes:max,meanRgbBytes:total/(actual.length/4*3),alphaBytes:alpha};result.passed=max<=tolerance.maxRgbBytes&&result.meanRgbBytes<=tolerance.meanRgbBytes&&alpha===0;results.push(result);console.log('compositor '+JSON.stringify(result));if(!result.passed)failures.push(label);}
  let compositor;
  try{
+  // Independent spatial oracle. Agreement between GL and WebGPU alone
+  // cannot detect both implementations swapping the same subpixel rows.
+  // Reconstruct a smooth signal at the true 2x pixel centers along each axis.
+  for(const axis of ['x','y','diagonal']){
+   const sw=64,sh=48,ow=sw*2,oh=sh*2,pixels=new Uint8Array(sw*sh*4);
+   const signal=(x,y)=>Math.round(128+96*Math.sin(.29*(axis==='x'?x:axis==='y'?y:(x+y)*.7)));
+   for(let y=0;y<sh;y++)for(let x=0;x<sw;x++){
+    const i=4*(y*sw+x),v=signal(x,y);pixels.set([v,v,v,255],i);
+   }
+   const actual=reference(pixels,pixels,sw,sh,ow,oh,'ravu',0,false);
+   let total=0,n=0;
+   for(let y=6;y<oh-6;y++)for(let x=6;x<ow-6;x++){
+    total+=Math.abs(actual[4*(y*ow+x)]-signal((x-.5)/2,(y-.5)/2));n++;
+   }
+   const mae=total/n;
+   if(!(mae<1.5))failures.push('RAVU '+axis+' subpixel positioning, mean absolute error '+mae);
+  }
   for(const mode of ['rgba','external']){
    if(mode==='external'&&typeof VideoFrame!=='function')throw new Error('VideoFrame unavailable; both source routes are required.');
    compositor=await VENeuralCompositor.create(device,base,{captureMode:mode,lut});compositor.setVisible(true);

@@ -10,8 +10,7 @@ if (typeof FiQuality === "undefined" && typeof require === "function") globalThi
  *
  * Canvas as a sibling immediately after <video> (same container):
  *  - DOM order places it ABOVE the video without fighting the site's z-index.
- *  - Scrolls/resizes with the player; while scrolling, the effect pauses to free
- *    the page compositor.
+ *  - Scrolls and resizes with the player without dropping a valid frame pair.
  *  - pointer-events:none => clicks pass through; controls (siblings after the
  *    canvas) remain visible and clickable.
  *
@@ -34,7 +33,7 @@ function playingWeight(v) {
   return ready && !stopped ? 1 : 0.3;
 }
 
-function pickLargestVideo(videos, vw, vh) {
+function pickLargestVideo(videos, vw, vh, incumbent = null) {
   let best = null;
   let bestScore = 0;
   for (const v of videos) {
@@ -51,7 +50,8 @@ function pickLargestVideo(videos, vw, vh) {
       const style = getComputedStyle(v);
       if (style.visibility === "hidden" || style.visibility === "collapse" || Number(style.opacity) === 0) continue;
     }
-    const score = area * playingWeight(v);
+    // Avoid switching back and forth near the midpoint of two feed items.
+    const score = area * playingWeight(v) * (v === incumbent && !v.paused && !v.ended ? 1.12 : 1);
     if (score > bestScore) {
       bestScore = score;
       best = v;
@@ -62,6 +62,7 @@ function pickLargestVideo(videos, vw, vh) {
 
 const DEFAULT_SETTINGS = Object.freeze({
   mode: "off",
+  resumeMode: "ravu",
   strength: 100,
   protectNoise: false,
   outline: false,
@@ -95,6 +96,7 @@ function normalizeSettings(value = {}) {
     };
   return {
     mode: ["off", "native", "rcas", "ravu"].includes(mode) ? mode : DEFAULT_SETTINGS.mode,
+    resumeMode: ["native","rcas","ravu"].includes(value.resumeMode) ? value.resumeMode : "ravu",
     strength: Number.isFinite(strength)
       ? Math.min(100, Math.max(0, Math.round(strength)))
       : DEFAULT_SETTINGS.strength,
@@ -384,10 +386,10 @@ const TAG = "[fv-enhancer]";
 const CANVAS_ID = "fv-enhancer-canvas";
 const COMPARE_LEFT_ID = "fv-enhancer-compare-left";
 const COMPARE_RIGHT_ID = "fv-enhancer-compare-right";
-const INTERACTION_PAUSE_MS = 450;
+const INTERACTION_PAUSE_MS = 140;
 const INTERACTION_PREVIEW_MS = 67;
 let canvas, gl, program, easuProgram, rcasProgram, ravuClassifyProgram, ravuStepProgram, ravuComposeProgram;
-let overlayInitPromise = null;
+let overlayInitPromise = null, easuPending = null;
 let overlayNeedsFirstFrame = false;
 let compareLeftEl = null;
 let compareRightEl = null;
@@ -462,7 +464,7 @@ let lastPlaybackTotal = null;
 let renderScale = 1;
 let targetWidth = 0;
 let targetHeight = 0;
-let stableWindows = 0;
+let stableWindows = 0, overloadedWindows = 0;
 let activePipeline = "disabled";
 let lastCanvasVisibility = "";
 let lastDatasetPipeline = "";
@@ -579,6 +581,11 @@ function beginFeedSession(video, { force = false, reason = "source changed" } = 
     activeFeedSession = { id: feedSessionId, video, active: true };
   }
   if (feedSessionId !== previousId) {
+    if (typeof resetPresentationStats === "function") resetPresentationStats();
+    if (previousId && settings.compare) {
+      settings = { ...settings, compare: false };
+      removeCompareLabels();
+    }
     fiDisplayLeadMs = fiDisplayCallbackDelayMs = 0;
     fiDisplayLeads.length = fiDisplayCallbackDelays.length = 0;
   }
@@ -601,8 +608,8 @@ function isCurrentFeedSession(video, id = feedSessionId) {
 }
 
 function canRender() {
-  return settings.mode !== "off" && overlayVisible && hasVisibleVideo && (!currentVideo || currentVideo !== blockedVideo) &&
-    (!scrolling || settings.interaction !== "smooth") && videoInViewport &&
+  return status !== "context-lost" && settings.mode !== "off" && overlayVisible && hasVisibleVideo && (!currentVideo || currentVideo !== blockedVideo) &&
+    videoInViewport &&
     (typeof document === "undefined" || !document.hidden);
 }
 
@@ -774,8 +781,17 @@ function setRavuComposeUniforms(sourceW, sourceH, outTexelX, outTexelY, compare)
   lastRavuCompare = compare;
 }
 
+function resetPresentationStats() {
+  fiMidPerSec = fiRealPerSec = fiGpuElapsedMs = 0;
+  overloadedWindows = stableWindows = 0;
+  metricReport = { fps:0, midFps:0, videoFps:0, missed:0, missedPct:0, latePct:null,
+    videoDropped:0, videoDroppedPct:0, cpuMs:null, cpuMaxMs:null, gpuMs:null, decoderMs:null, renderScale };
+  resetMetricWindow(performance.now());
+}
+
 function resetMetricWindow(now) {
   metricWindow = {
+    stats: typeof activeFeedSession === "undefined" ? null : activeFeedSession?.stats,
     start: now, callbacks: 0, realDrawn: 0, midDrawn: 0, missed: 0, late: 0,
     cpuTotal: 0, cpuMax: 0, cpuSamples: 0, gpuTotal: 0, gpuSamples: 0,
     decoderTotal: 0, decoderSamples: 0, hasMetadata: false,
@@ -811,16 +827,17 @@ function selectAutoScale(currentScale, stableCount, report) {
   if (report.videoFps <= 0) return { scale: currentScale, stable: stableCount };
   const budget = 1000 / report.videoFps;
   const gpu = report.gpuMs === null ? 0 : report.gpuMs;
-  const late = report.latePct === null ? 0 : report.latePct;
+  // A callback near vsync is not a missed presentation.
+  const dropped = report.videoDroppedPct || 0;
   const expensive = report.cpuMs > budget * 0.5 || gpu > budget * 0.6;
-  const overloaded = report.missedPct > 1 || late > 10 || expensive;
-  const severe = report.missedPct > 8 || late > 35 ||
+  const overloaded = report.missedPct > 1 || dropped > 2 || expensive;
+  const severe = report.missedPct > 8 || dropped > 5 ||
     report.cpuMs > budget * 0.8 || gpu > budget * 0.9;
   const index = levels.indexOf(currentScale);
   if (overloaded && index > 0) {
     return { scale: levels[Math.max(0, index - (severe ? 2 : 1))], stable: 0 };
   }
-  if (!overloaded && report.missed === 0 && late <= 2) {
+  if (!overloaded && report.missed === 0 && dropped <= 1) {
     const stable = stableCount + 1;
     if (stable >= 5 && index < levels.length - 1) {
       return { scale: levels[index + 1], stable: 0 };
@@ -844,9 +861,9 @@ function adjustedRcasStrength(strength, upscaleRatio) {
   return strength * haloProtection;
 }
 
-function fiOutputFps(sourceFps, enabled) {
+function fiOutputFps(sourceFps, measuredMids) {
   const fps = Number(sourceFps);
-  return Number.isFinite(fps) && fps > 0 ? fps * (enabled ? 2 : 1) : 0;
+  return Number.isFinite(fps) && fps > 0 ? fps + Math.max(0, Number(measuredMids) || 0) : 0;
 }
 
 function shouldUseRavu(sourceW, sourceH, outputW, outputH, quality) {
@@ -890,8 +907,8 @@ function adaptRenderScale(report) {
   const next = selectAutoScale(renderScale, stableWindows, {
     ...report,
     videoFps: fiOutputFps(
-      report.videoFps,
-      settings.fiInfra,
+      report.videoFps * (currentVideo?.playbackRate || 1),
+      settings.fiInfra ? report.midFps : 0,
     ),
   });
   next.scale = Math.min(
@@ -899,6 +916,10 @@ function adaptRenderScale(report) {
     autoScaleCap(targetWidth, targetHeight, report.videoFps || 60),
   );
   stableWindows = next.stable;
+  if (next.scale < renderScale) {
+    if (++overloadedWindows < 2) return;
+  }
+  overloadedWindows = 0;
   if (next.scale !== renderScale) {
     setRenderScale(next.scale,
       next.scale < renderScale ? "— overload detected" : "— five stable windows");
@@ -1090,6 +1111,7 @@ function recordVideoFrame(now, metadata) {
 function recordDraw(cpuMs, isFiMid = false) {
   if (!metricWindow) resetMetricWindow(performance.now());
   metricWindow[isFiMid ? "midDrawn" : "realDrawn"]++;
+  metricWindow.stats?.add(isFiMid ? "interpolated" : "original");
   if (!isFiMid && Number.isFinite(cpuMs)) {
     metricWindow.cpuSamples++;
     metricWindow.cpuTotal += cpuMs;
@@ -1196,12 +1218,14 @@ function warmFiPrograms() {
 }
 
 function fiWarmGpu() {
-  if (!settings.fiInfra || fiGpuState === "unavailable") return;
+  if (!gl || !settings.fiInfra || fiGpuState === "unavailable") return;
   const width=currentVideo?.videoWidth||0,height=currentVideo?.videoHeight||0;
   if (!width || !height) return;
   fiMeasureDisplay();
   if (fiGpuInit) {
-    if (fiGpuInitSize && (fiGpuInitSize.width!==width || fiGpuInitSize.height!==height)) fiGpuController?.abort();
+    // Device/model preparation survives scroll churn. Only a shape-specific
+    // resize can be cancelled. The completion path targets the latest size.
+    if (fiGpuEngine && fiGpuInitSize && (fiGpuInitSize.width!==width || fiGpuInitSize.height!==height)) fiGpuController?.abort();
     return;
   }
   if (fiGpuEngine && !fiGpuEngine.lost) {
@@ -1232,10 +1256,10 @@ function fiWarmGpu() {
     if (requested === "ifrnet" && !fiNeuralFailure) {
       try {
         const bytes = await VENeuralClient.load();
-        if (generation !== fiGpuGeneration || controller.signal.aborted || !gl || !currentVideo?.videoWidth) return null;
+        if (generation !== fiGpuGeneration || controller.signal.aborted || !gl) return null;
         let engine = null;
         if (!fiWebGpuFailure && typeof VENeuralWebGPU !== "undefined" && globalThis.navigator?.gpu) {
-          try { engine = await VENeuralWebGPU.create(gl, bytes, width, height, profile, 0, controller.signal, {captureMode:"snapshot",filteredSources:true,genericConcat:true,genericFlow:true,stagedStorage:true}); }
+          try { engine = await VENeuralWebGPU.create(gl, bytes, width, height, profile, 0, controller.signal, {captureMode:"snapshot",lazyBridge:true,filteredSources:true,genericConcat:true,genericFlow:true,stagedStorage:true}); }
           catch (error) {
             if (controller.signal.aborted || error.name === "AbortError") throw error;
             if (generation === fiGpuGeneration) fiWebGpuFailure = String(error.message || error);
@@ -1498,13 +1522,20 @@ function fiRequestIfrPair() {
     }
     submitted=true;return true;
   };
+  const stats = typeof activeFeedSession === "undefined" ? null : activeFeedSession?.stats;
+  stats?.add("submitted");
   fiNeuralTarget=slot;fiGpuBusy=true;fiMethod="pending";
   fiSkipReason="Computing a neural frame for the next display slot.";
   const quantumMs=Math.min(4,duration*(engine.backend==="webgpu" ? .24 : .12));
   const deadlineBudget=slot.deadline-performance.now();
   engine.estimate(prev,curr,serial,slot.phase,{deadline:slot.deadline,valid,cacheValid,quantumMs,
     debug,onSubmitted}).then(result=>{
-    if(!cacheValid())return;
+    if(!cacheValid()) { stats?.add("obsolete"); return; }
+    if(!result?.valid) stats?.add(engine.lastRun?.reason==="deadline" ? "expired" : "obsolete");
+    else {
+      stats?.add("ready", result.elapsedMs);
+      if (!submitted && (!valid() || performance.now()>slot.deadline)) stats?.add("expired");
+    }
     if(!result?.valid){
       // A partial run is not a full cost measurement. Repeated deadline misses
       // instead permit a bounded latest-slot probe, so a cost increase cannot
@@ -1572,12 +1603,12 @@ function fiObserveDisplayCallback(now) {
 }
 
 function fiMeasureDisplay() {
-  if (fiDisplayRaf !== null || !settings.fiInfra || stopped) return;
+  if (fiDisplayRaf !== null || !settings.fiInfra || stopped || currentVideo?.paused || currentVideo?.ended) return;
   let previous = null;
   const intervals = [];
   const sample = now => {
     fiDisplayRaf = null;
-    if (!settings.fiInfra || document.hidden || stopped || !currentVideo || !canRender()) return;
+    if (!settings.fiInfra || document.hidden || stopped || !currentVideo || currentVideo.paused || currentVideo.ended || !canRender()) return;
     fiObserveDisplayCallback(now);
     if (previous !== null && now - previous > 2 && now - previous < 80) intervals.push(now - previous);
     previous = now;
@@ -2158,12 +2189,57 @@ function fiScheduleMidFrame(pairSerial, metadata) {
 // Overlay + GL
 // --------------------------------------------------------------------------
 
+// A lost context invalidates every GL object and cached uniform. Replace
+// the canvas on restoration so pending promises still identify the old GL.
+function watchOverlayContext(surface) {
+  surface.addEventListener("webglcontextlost", event => {
+    event.preventDefault();
+    if (surface !== canvas || stopped) return;
+    cancelScheduledFrame();
+    invalidateRavuRetry();
+    fiReleaseGpu();
+    resetFiPairState();
+    resetVideoFrameHistory();
+    status = "context-lost";
+    lastError = "Waiting for the graphics context to recover.";
+    updateCanvasVisibility();
+    gl = program = rcasProgram = easuProgram = easuPending = null;
+    overlayInitPromise = null;
+    texture = vao = framebuffer = upscaledTexture = null;
+    ravuClassifyProgram = ravuStepProgram = ravuComposeProgram = null;
+    ravuFramebuffer = ravuPackedTexture = ravuLutTexture = ravuClassifyFramebuffer = ravuClassifyTexture = null;
+    ravuShadersPromise = ravuLutPromise = ravuLutData = null;
+    ravuFloatChecked = ravuFloatTarget = ravuLutReady = false;
+    ravuShaderError = ravuLutError = "";
+    spatialTextures.clear(); spatialActive.clear(); spatialTextureBytes = 0;
+    textureWidth = textureHeight = intermediateWidth = intermediateHeight = ravuWidth = ravuHeight = 0;
+    fiPrevTexture = fiCurrTexture = fiOutTexture = fiHistoryTexture = null;
+    fiForwardMvTexture = fiBackwardMvTexture = fiOutFb = fiCopyFb = null;
+    fiTextureW = fiTextureH = fiOutW = fiOutH = fiBufferedW = fiBufferedH = 0;
+    fiBufferedTextures.length = gpuQueries.length = 0;
+    fiBlendProgram = fiWarpProgram = timerExt = null;
+    lastDirectTexelX = lastRcasTexelX = lastRavuSourceW = NaN;
+    overlayNeedsFirstFrame = true;
+  });
+  surface.addEventListener("webglcontextrestored", () => {
+    if (surface !== canvas || stopped) return;
+    surface.remove();
+    canvas = null;
+    if (settings.mode === "off") return;
+    status = "preparing";
+    resetPresentationStats();
+    if (currentVideo) activateRenderer(true);
+    scheduleRescan();
+  });
+}
+
 function createOverlay() {
   const existing = document.getElementById(CANVAS_ID);
   if (existing) existing.remove();
 
   canvas = document.createElement("canvas");
   canvas.id = CANVAS_ID;
+  if (canvas.addEventListener) watchOverlayContext(canvas);
   lastCanvasVisibility = "";
   lastDatasetPipeline = "";
   lastDatasetError = "";
@@ -2261,14 +2337,19 @@ async function prepareOverlayPrograms(context) {
 
 function ensureEasuProgram() {
   if (easuProgram) return true;
-  // RAVU, native playback and RCAS without enlargement never use EASU.
-  // Avoid compiling its large shader while opening those pipelines.
-  easuProgram = linkProgram(VERT, EASU_FRAG);
-  if (!easuProgram) { status = "no-webgl"; return false; }
-  easuTexLoc = gl.getUniformLocation(easuProgram, "u_tex");
-  gl.useProgram(easuProgram);
-  gl.uniform1i(easuTexLoc, 0);
-  return true;
+  if (easuPending) return false;
+  const context = gl;
+  easuPending = linkProgramCooperatively(VERT, EASU_FRAG).then(next => {
+    if (context !== gl || context.isContextLost()) return;
+    easuProgram = next;
+    easuTexLoc = gl.getUniformLocation(next, "u_tex");
+    gl.useProgram(next);
+    gl.uniform1i(easuTexLoc, 0);
+    if (settings.mode === "rcas" && currentVideo?.paused) draw();
+  }).catch(error => {
+    if (context === gl) log("EASU unavailable, retaining RCAS", error.message);
+  });
+  return false;
 }
 
 function compile(type, src) {
@@ -2408,6 +2489,7 @@ function loadRavuShaders() {
       return true;
     })
     .catch((error) => {
+      if (gl !== context) return false;
       ravuShaderError = `RAVU-lite: ${error.message || error}`;
       lastError = ravuShaderError;
       log("failed to load RAVU-lite shaders:", error);
@@ -2419,12 +2501,14 @@ function loadRavuShaders() {
 function loadRavuLut() {
   if (ravuLutReady) return Promise.resolve(true);
   if (ravuLutPromise) return ravuLutPromise;
+  const context = gl;
   ravuLutPromise = fetch(ext.runtime.getURL("third_party/ravu-lite/ravu-lite-lut3.bin"))
     .then((response) => {
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       return response.arrayBuffer();
     })
     .then((buffer) => {
+      if (context !== gl) return false;
       if (buffer.byteLength !== 59904) {
         throw new Error(`LUT has ${buffer.byteLength} bytes; expected 59904`);
       }
@@ -2445,6 +2529,7 @@ function loadRavuLut() {
       return true;
     })
     .catch((error) => {
+      if (context !== gl) return false;
       ravuLutError = `RAVU-lite: ${error.message || error}`;
       lastError = ravuLutError;
       log("failed to load RAVU-lite LUT:", error);
@@ -2852,7 +2937,13 @@ function fiDrawDirect(options, drawKind, cpuStart) {
   } catch (error) {
     fiLeaveDirectCompositor(); fiUseClassicFallback(engine, error); return true;
   }
-  if (!shown) return true;
+  if (!shown) {
+    if (drawKind !== "redraw" && metricWindow) {
+      metricWindow.stats?.add("refused");
+      if (drawKind === "capture") metricWindow.missed = (metricWindow.missed || 0) + 1;
+    }
+    return true;
+  }
   activePipeline = (config.algorithm === "ravu" ? config.strength > 0 ? "RAVU-lite AR → RCAS" : "RAVU-lite AR" : config.algorithm === "native" ? "Native" : "RCAS") +
     (presentation === "mid" ? " · FI ifrnet" : presentation === "anchor" ? " · FI anchor" : "");
   fiLastPresentation = presentation;
@@ -3124,13 +3215,13 @@ function draw(options = {}) {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     activePipeline = "Native";
   } else {
-    const useEasu = canvas.width > srcW || canvas.height > srcH;
+    const useEasu = (canvas.width > srcW || canvas.height > srcH) && ensureEasuProgram();
     selectSpatialTargets(false, useEasu);
     const rcasStrength = adjustedRcasStrength(
       settings.strength / 100,
       Math.max(canvas.width / srcW, canvas.height / srcH),
     );
-    if (useEasu && (!ensureEasuProgram() || !ensureIntermediate())) {
+    if (useEasu && !ensureIntermediate()) {
       if (gpuQuery) {
         gl.endQuery(timerExt.TIME_ELAPSED_EXT);
         gl.deleteQuery(gpuQuery);
@@ -3337,6 +3428,7 @@ function onFrame(now, metadata, callbackVideo = null, callbackSession = 0) {
     return;
   }
   schedule();
+  if (freshFrame) activeFeedSession?.stats?.add("received");
   if (freshFrame) draw({ newVideoFrame: true, videoMetadata: metadata, frameTime: now });
   if (freshFrame) {
     lastFreshFrameTime = now;
@@ -3354,7 +3446,7 @@ function frameSchedulerKind(fiEnabled, hasVideoFrameCallback) {
 }
 
 function schedule() {
-  if (stopped || rafId !== null || !currentVideo || !canRender()) return;
+  if (stopped || rafId !== null || !currentVideo || currentVideo.paused || currentVideo.ended || !canRender()) return;
   const video = currentVideo;
   const session = feedSessionId;
   const callback = (now, metadata) => onFrame(now, metadata, video, session);
@@ -3461,6 +3553,7 @@ function scheduleRescan() {
 }
 
 function handleVisibilityChange() {
+  if (activeFeedSession?.stats) activeFeedSession.stats.last = null;
   updateCanvasVisibility();
   if (document.hidden) {
     cancelScheduledFrame();
@@ -3474,6 +3567,37 @@ function handleVisibilityChange() {
   }
 }
 
+// Discovery observes viewport candidates independently from the current
+// player's visibility/geometry observer. A scroll uses only this shortlist.
+const candidateIndex = {observer:null, tracked:new Set(), visible:new Set(), scrolling:false};
+function feedCandidates() {
+  const index = candidateIndex;
+  if (index.observer && index.scrolling) {
+    index.scrolling = false;
+    return [...index.visible].filter(video => video.isConnected);
+  }
+  const videos = document.querySelectorAll("video");
+  if (!document.documentElement || typeof IntersectionObserver !== "function") return videos;
+  if (!index.observer) index.observer = new IntersectionObserver(entries => {
+    let changed = false;
+    for (const entry of entries) {
+      if (!index.tracked.has(entry.target)) continue;
+      if (entry.isIntersecting && entry.intersectionRatio > 0) {
+        if (!index.visible.has(entry.target)) changed = true;
+        index.visible.add(entry.target);
+      } else if (index.visible.delete(entry.target)) changed = true;
+    }
+    if (changed) { index.scrolling = false; scheduleRescan(); }
+  }, {threshold:[0,.01,.5]});
+  const live = new Set(videos);
+  for (const video of index.tracked) if (!live.has(video)) {
+    index.visible.delete(video);
+    index.observer.unobserve(video);
+  }
+  for (const video of videos) if (!index.tracked.has(video)) index.observer.observe(video);
+  index.tracked = live;
+  return videos;
+}
 function ensureVideoIntersectionObserver() {
   if (typeof IntersectionObserver !== "function") return null;
   if (!videoIntersectionObserver) {
@@ -3494,10 +3618,7 @@ function attachActivePageListeners() {
   if (videoResizeObserver && currentVideo) videoResizeObserver.observe(currentVideo);
   if (videoIntersectionObserver && currentVideo) videoIntersectionObserver.observe(currentVideo);
   window.addEventListener("resize", markDirty, { passive: true });
-  window.addEventListener("wheel", suspendOverlayForInteraction, { passive: true, capture: true });
-  window.addEventListener("touchmove", suspendOverlayForInteraction, { passive: true, capture: true });
   window.addEventListener("scroll", suspendOverlayForInteraction, { passive: true, capture: true });
-  window.addEventListener("keydown", suspendOverlayForNavigationKey, true);
   document.addEventListener("fullscreenchange", markDirty);
   document.addEventListener("visibilitychange", handleVisibilityChange);
 }
@@ -3509,23 +3630,28 @@ function detachActivePageListeners() {
   if (!activePageListeners) return;
   activePageListeners = false;
   window.removeEventListener("resize", markDirty);
-  window.removeEventListener("wheel", suspendOverlayForInteraction, true);
-  window.removeEventListener("touchmove", suspendOverlayForInteraction, true);
   window.removeEventListener("scroll", suspendOverlayForInteraction, true);
-  window.removeEventListener("keydown", suspendOverlayForNavigationKey, true);
   document.removeEventListener("fullscreenchange", markDirty);
   document.removeEventListener("visibilitychange", handleVisibilityChange);
   if (videoResizeObserver) videoResizeObserver.disconnect();
   if (videoIntersectionObserver) videoIntersectionObserver.disconnect();
 }
 
-function handleVideoDiscovery() {
+function handleVideoDiscovery(event) {
+  if (event?.type === "scroll" && candidateIndex.observer && candidateIndex.tracked.size) {
+    if (candidateIndex.visible.size < 2) return;
+    candidateIndex.scrolling = true;
+  } else candidateIndex.scrolling = false;
   scheduleRescan();
 }
 
 function handleVideoReset(event) {
   if (!currentVideo || event.target !== currentVideo) return;
-  if (event.type === "emptied") fiGpuController?.abort();
+  if (event.type === "playing" || event.type === "seeking") {
+    resetMetricWindow(performance.now());
+    if (activeFeedSession?.stats) activeFeedSession.stats.last = null;
+  }
+  if (event.type === "emptied" && fiGpuEngine) fiGpuController?.abort();
   cancelScheduledFrame();
   invalidateRavuRetry();
   beginFeedSession(currentVideo, {
@@ -3542,10 +3668,10 @@ function handleVideoReset(event) {
     metricReport.videoFps = 0;
     layoutDirty = true;
   }
+  if (status === "context-lost") return;
   status = "buffering";
   updateCanvasVisibility();
-  // Abort obsolete shape preparation immediately instead of letting it compile
-  // fully and only noticing the new dimensions on the next frame pair.
+  // Reuse device preparation and direct only the resize to the current source.
   if (settings.fiInfra && currentVideo.videoWidth) fiWarmGpu();
   if (currentVideo.readyState >= 2 && !["emptied", "seeking"].includes(event.type)) draw({newVideoFrame:true});
   scheduleRescan();
@@ -3554,6 +3680,11 @@ function handleVideoReset(event) {
 
 function handleStillFrame(event) {
   if (!currentVideo || !event || event.target !== currentVideo) return;
+  if (currentVideo.paused || currentVideo.ended) {
+    cancelScheduledFrame();
+    if (fiDisplayRaf !== null) cancelAnimationFrame(fiDisplayRaf);
+    fiDisplayRaf = null;
+  }
   resetFiPairState();
   resetVideoFrameHistory();
   if (currentVideo.readyState >= 2) draw({ newVideoFrame: true });
@@ -3588,6 +3719,11 @@ function attachDiscoveryListeners() {
 function detachDiscoveryListeners() {
   if (!discoveryListeners) return;
   discoveryListeners = false;
+  candidateIndex.observer?.disconnect();
+  candidateIndex.observer = null;
+  candidateIndex.tracked.clear();
+  candidateIndex.visible.clear();
+  candidateIndex.scrolling = false;
   for (const type of ["emptied", "loadedmetadata", "seeking", "playing", "ratechange", "resize"]) {
     document.removeEventListener(type, handleVideoReset, true);
   }
@@ -3636,7 +3772,7 @@ function rescan() {
     deactivateRenderer();
     return;
   }
-  const videos = document.querySelectorAll("video");
+  const videos = feedCandidates();
   if (videos.length === 0) {
     cancelScheduledFrame();
     if (videoResizeObserver) videoResizeObserver.disconnect();
@@ -3652,7 +3788,7 @@ function rescan() {
     hideCanvas();
     return;
   }
-  const next = pickLargestVideo(videos, window.innerWidth, window.innerHeight);
+  const next = pickLargestVideo(videos, window.innerWidth, window.innerHeight, currentVideo);
   if (!next) {
     cancelScheduledFrame();
     cancelFiMid();
@@ -3736,7 +3872,10 @@ function applySettings(value) {
   settings = normalizeSettings(value);
   const engineChanged = settings.fiEngine !== previous.fiEngine ||
     settings.fiProfile !== previous.fiProfile || settings.fiNeuralRevision !== previous.fiNeuralRevision || settings.fiModelRevision !== previous.fiModelRevision;
-  if (engineChanged) {fiAnalyticStep=0;fiAnalyticSlow=0;fiAnalyticRetryAt=0;globalThis.VENeuralClient?.clear();}
+  if (engineChanged) {
+    fiAnalyticStep=0;fiAnalyticSlow=0;fiAnalyticRetryAt=0;
+    if (settings.fiModelRevision !== previous.fiModelRevision) globalThis.VENeuralClient?.clear();
+  }
   if ((!settings.fiInfra && previous.fiInfra) || engineChanged) fiReleaseGpu();
   const modeChanged = settings.mode !== previous.mode;
   const qualityChanged = settings.quality !== previous.quality;
@@ -3770,6 +3909,7 @@ function applySettings(value) {
     setRenderScale(1, "— automatic mode reset");
   }
   if (fiChanged) {
+    fiMidPerSec = metricReport.midFps = 0;
     fiGpuSampleScale = 1;
     fiGpuSlowPairs = 0;
     resetFiPairState();
@@ -3808,23 +3948,56 @@ function applySettings(value) {
   if (modeChanged && canvas) flashModeChange();
 }
 
+// Each host has an optional, independent profile. Absence means inheritance.
+// Debugging and side-by-side comparison belong only to the active tab.
+const temporaryKeys = new Set(["compare", "outline", "fiDebug"]);
+const siteKey = typeof location === "undefined" ? "" : "site:" + location.hostname;
+let globalProfile = {...DEFAULT_SETTINGS}, siteProfile = null;
+function applyProfile() {
+  const profile = {...globalProfile, ...siteProfile};
+  for (const key of temporaryKeys) profile[key] = settings[key];
+  applySettings(profile);
+}
 function loadSettings() {
   ext.storage.onChanged.addListener((changes, area) => {
     if (area !== "local") return;
-    const next = { ...settings };
-    for (const key of Object.keys(DEFAULT_SETTINGS)) {
-      if (changes[key]) next[key] = changes[key].newValue;
+    let changed = false;
+    if (changes[siteKey]) {
+      siteProfile = changes[siteKey].newValue ?? null;
+      changed = true;
     }
-    applySettings(next);
+    for (const key of Object.keys(DEFAULT_SETTINGS)) {
+      if (!changes[key] || temporaryKeys.has(key)) continue;
+      globalProfile[key] = changes[key].newValue ?? DEFAULT_SETTINGS[key];
+      if (!siteProfile || !(key in siteProfile)) changed = true;
+    }
+    if (changed) applyProfile();
   });
-  return ext.storage.local.get(DEFAULT_SETTINGS)
-    .then(applySettings)
-    .catch((error) => {
-      log("could not load preferences:", error);
-    })
-    .finally(() => {
-      settingsLoaded = true;
-    });
+  return ext.storage.local.get({...DEFAULT_SETTINGS, [siteKey]:null}).then(values => {
+    siteProfile = values[siteKey] ?? null;
+    delete values[siteKey];
+    globalProfile = {...DEFAULT_SETTINGS,...values};
+    applyProfile();
+  }).catch(error => log("could not load preferences:",error))
+    .finally(() => {settingsLoaded = true;});
+}
+
+// Only the extension popup asks for a still. No ongoing capture, page
+// screenshot, persistent pixels, external request or cross-origin bypass.
+function previewSample() {
+  const video = currentVideo;
+  if (!video || !canShowOverlayFrame() || video.readyState < 2 || video.mediaKeys ||
+      !video.videoWidth || !video.videoHeight || video.isConnected === false) return null;
+  const w = Math.min(368,video.videoWidth,Math.floor(video.videoHeight * 2.5));
+  const h = Math.max(1,Math.round(w / 2.5));
+  if (w < 16) return null;
+  try {
+    const sample = document.createElement("canvas");
+    sample.width = w; sample.height = h;
+    sample.getContext("2d",{alpha:false}).drawImage(video,
+      Math.floor((video.videoWidth-w)/2),Math.floor((video.videoHeight-h)/2),w,h,0,0,w,h);
+    return {session:feedSessionId,original:sample.toDataURL("image/png")};
+  } catch { return null; }
 }
 
 function snapshot() {
@@ -3854,7 +4027,9 @@ function snapshot() {
       ? "video frame"
       : "display refresh",
     settings: { ...settings },
-    metrics: { ...metricReport, gpuSupported: Boolean(timerExt) },
+    site: typeof location === "undefined" ? "" : location.hostname,
+    scope: siteProfile ? "site" : "global",
+    metrics: { ...metricReport, gpuSupported: Boolean(timerExt), recent: activeFeedSession?.stats?.report(now) },
     feed: feedSessionManager?.snapshot?.() || (currentVideo ? { id: feedSessionId, active: true } : null),
     fi: {
       presentationDelayMs: fiLatencyActive ? lastVideoFrameDurationMs * (fiBufferedMode && fiHasHistory ? 2 : 1) : 0,
@@ -3871,6 +4046,7 @@ function snapshot() {
       analytic: fiGpuEngine?.kind === "analytic" ? {...fiGpuEngine.stats, late:fiAnalyticLate, step:fiAnalyticStep, cooldownMs:Math.max(0,fiAnalyticRetryAt-now)} : null,
       neural: ["neural","ifrnet"].includes(fiGpuEngine?.kind) ? { ...fiGpuEngine.stats, modelSize: fiGpuEngine.modelSize, debug: settings.fiDebug,
         ...(fiGpuEngine.kind==="ifrnet"?{cancelled:fiGpuEngine.diagnostics.cancelledPairs,
+          ringHits:fiGpuEngine.diagnostics.ringHits,bridgeBuilds:fiGpuEngine.diagnostics.bridgeBuilds,
           captureMode:fiGpuEngine.captureMode,videoSnapshots:fiGpuEngine.diagnostics.videoSnapshots,
           videoSnapshotFallbacks:fiGpuEngine.diagnostics.videoSnapshotFallbacks,
           stagedConvolutions:fiGpuEngine.diagnostics.stagedConvolutions,
@@ -3918,45 +4094,30 @@ function toggleOverlay() {
   return snapshot();
 }
 
-function suspendOverlayForNavigationKey(event) {
-  if (![
-    "ArrowDown", "ArrowUp", "PageDown", "PageUp", "Home", "End", " ",
-  ].includes(event.key)) return;
-  suspendOverlayForInteraction();
-}
-
-function suspendOverlayForInteraction() {
-  if (stopped || settings.mode === "off" || !overlayVisible || !canvas ||
-      (typeof document !== "undefined" && document.hidden)) return;
-  layoutDirty = true;
-  scheduleRescan();
-  if (settings.interaction === "quality") return;
+function suspendOverlayForInteraction(event) {
+  if (stopped || settings.mode === "off" || !overlayVisible || !canvas || document.hidden) return;
+  // Scroll inside an unrelated comment pane must not disturb the player.
+  const target = event?.target;
+  if (target && target !== document && target !== window && !target.contains?.(currentVideo)) return;
+  markDirty();
+  if (settings.interaction !== "balanced") return;
+  // Reduced-rate preview is explicitly opt-in. Default playback remains live.
   if (scrollResumeTimer !== null) clearTimeout(scrollResumeTimer);
   if (!scrolling) {
     scrolling = true;
-    layoutDirty = true;
     cancelScheduledFrame();
     resetFiPairState();
-    resetVideoFrameHistory();
-    updateCanvasVisibility();
     schedule();
   }
-  let resumeTimer = null;
-  resumeTimer = setTimeout(() => {
-    // Scrolling belongs to the input gesture, not the video that happened to
-    // be selected when it began. A size/source change must not leave the new
-    // session permanently stuck in the reduced-rate scroll path.
-    if (scrollResumeTimer !== resumeTimer) return;
+  scrollResumeTimer = setTimeout(() => {
     scrollResumeTimer = null;
     scrolling = false;
-    layoutDirty = true;
-    resetFiPairState();
+    markDirty();
     resetVideoFrameHistory();
     resetMetricWindow(performance.now());
-    updateCanvasVisibility();
+    cancelScheduledFrame();
     schedule();
   }, INTERACTION_PAUSE_MS);
-  scrollResumeTimer = resumeTimer;
 }
 
 function stop() {
@@ -3989,6 +4150,17 @@ function runSpike() {
   window.__fvEnhancerLoaded = true;
 
   ext.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (message?.type === "fv-preview") {
+      if (_sender?.id === ext.runtime.id) sendResponse(previewSample());
+      else sendResponse(null);
+      return;
+    }
+    if (message?.type === "fv-profile") {
+      siteProfile = message.settings || null;
+      applyProfile();
+      sendResponse(snapshot());
+      return;
+    }
     if (message && message.type === "fv-status") sendResponse(snapshot());
     if (message && message.type === "fv-toggle") sendResponse(toggleOverlay());
     if (message && message.type === "fv-settings") {
@@ -4002,7 +4174,7 @@ function runSpike() {
     rescan();
   });
 
-  log("inicializado em", location.href);
+  log("initialized");
 }
 
 // --------------------------------------------------------------------------
@@ -4263,7 +4435,7 @@ function selfCheck() {
       Math.abs(adjustedRcasStrength(1, 3) - 0.7) > 1e-6) {
     throw new Error("selfCheck: halo protection calculated the wrong strength");
   }
-  if (fiOutputFps(24, true) !== 48 || fiOutputFps(30, false) !== 30 ||
+  if (fiOutputFps(24, 17) !== 41 || fiOutputFps(30, 0) !== 30 ||
       fiOutputFps(0, true) !== 0 ||
       !shouldUseRavu(1920, 1080, 1792, 1008, "high") ||
       shouldUseRavu(1920, 1080, 1792, 1008, "balanced") ||

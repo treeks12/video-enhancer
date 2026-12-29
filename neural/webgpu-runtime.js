@@ -54,6 +54,9 @@ class Runtime {
   this.externalSource=externalAvailable&&options.captureMode!=='rgba'&&!this.videoSnapshot;
   this.captureMode=this.videoSnapshot?'snapshot':this.externalSource?'external':'rgba';
   this.canvasCopy=options.canvasCopy===true;
+  // Snapshot presentation normally stays on the device. Keep at most one
+  // drained size beside the live ring. Both count against the same limit.
+  this.spareRing=null;this.lazyBridge=options.lazyBridge===true;
   this.shaderOptions={externalSource:this.externalSource,compact:options.compact===true||options.generic===true,
    tiled:options.storageTiles===true||options.tiled!==false&&options.generic!==true,generic:options.generic===true,genericStorage:options.genericStorage===true,stagedStorage:options.stagedStorage===true,storageTiles:options.storageTiles===true,filteredSources:options.filteredSources===true,genericConcat:options.genericConcat===true,genericFlow:options.genericFlow===true};this.sourceBytes=0;
   this.sourceW=width;this.sourceH=height;this.dimensions=dimensions;this.busy=false;this.destroyed=false;this.lost=false;
@@ -68,7 +71,7 @@ class Runtime {
   this.inFlight=[];this.wave=null;this.nextUniformSlot=0;
   this.dispatchWork=INITIAL_WORK;this.dispatchTargetMs=TARGET_MS;
   this.dispatchWorkFloor=MIN_WORK;this.completionFloorMs=0;
-  this.diagnostics={shapeBuilds:0,shapeHits:0,resizes:0,stagedConvolutions:0,cancelledPairs:0,deadlinePairs:0,maxDispatchMs:0,maxInFlight:0,captureMisses:0,submittedPairs:0,videoSnapshots:0,videoSnapshotFallbacks:0};
+  this.diagnostics={ringHits:0,bridgeBuilds:0,shapeBuilds:0,shapeHits:0,resizes:0,stagedConvolutions:0,cancelledPairs:0,deadlinePairs:0,maxDispatchMs:0,maxInFlight:0,captureMisses:0,submittedPairs:0,videoSnapshots:0,videoSnapshotFallbacks:0};
   this.stats={completed:0,late:0,ms:0};
   this.uniformStride=Math.max(UNIFORM_BYTES,device.limits.minUniformBufferOffsetAlignment||256);
   try{
@@ -137,7 +140,15 @@ class Runtime {
   this.epoch++;this.lastSerial=-1;this.lastResult=null;
   if(this.externalSource)for(const source of this.sources)if(!source.refs)this.closeSource(source);
  }
+ discardSpare(){
+  const ring=this.spareRing;if(!ring)return;
+  this.spareRing=null;
+  for(const source of ring.sources)this.release(source.texture);
+  this.release(ring.output);
+  for(const program of this.pipelines.values())program.groups.clear();
+ }
  reserve(bytes){
+  if(this.memoryBytes+bytes>MEMORY_LIMIT)this.discardSpare();
   while(this.memoryBytes+bytes>MEMORY_LIMIT){
    const evict=[...this.shapes.values()].find(state=>state!==this.state||this.preparing);
    if(!evict)break;this.dropShape(evict);
@@ -263,17 +274,40 @@ class Runtime {
   await Promise.allSettled([...this.presentationJobs]);await this.compositor?.whenIdle();this.check(signal);
   this.check(signal);if(this.output&&width===this.sourceW&&height===this.sourceH)return;
   if(!(Number.isInteger(width)&&Number.isInteger(height)&&width>0&&height>0))throw new Error('Invalid IFRNet source dimensions.');
-  for(const source of this.sources){this.closeSource(source);this.release(source.texture);}this.sources=[];
-  this.memoryBytes-=this.sourceBytes;this.sourceBytes=0;this.release(this.output);this.output=null;
+  // All owners have drained. Never cache a frame, epoch or external handle.
+  const hit=this.spareRing?.width===width&&this.spareRing.height===height?this.spareRing:null;
+  if(hit)this.spareRing=null;
+  else this.discardSpare();
+  for(const source of this.sources)this.closeSource(source);
+  if(this.videoSnapshot&&this.output){
+   this.spareRing={width:this.sourceW,height:this.sourceH,sources:this.sources,output:this.output};
+  }else{
+   for(const source of this.sources)this.release(source.texture);
+   this.release(this.output);
+  }
+  this.sources=[];this.output=null;
+  this.memoryBytes-=this.sourceBytes;this.sourceBytes=0;
   for(const program of this.pipelines.values())program.groups.clear();
   if(this.canvasBytes){this.memoryBytes-=this.canvasBytes;this.canvasBytes=0;}
-  this.context?.unconfigure();this.context=null;this.stage=null;this.sourceW=width;this.sourceH=height;
+  this.context?.unconfigure();this.context=null;this.stage=null;this.blitGroup=null;
+  this.sourceW=width;this.sourceH=height;
+  if(hit){
+   this.sources=hit.sources;this.output=hit.output;this.diagnostics.ringHits++;
+  }else{
   if(this.externalSource){
    // Reserve a conservative full-RGBA equivalent for four retained frames.
    this.reserve(width*height*4*SOURCE_LIMIT);this.sourceBytes=width*height*4*SOURCE_LIMIT;this.memoryBytes+=this.sourceBytes;
   }
   for(let i=0;i<SOURCE_LIMIT;i++)this.sources.push({texture:this.externalSource?null:this.texture(width,height,'rgba8unorm',null,'IFRNet source snapshot '+i,GPUTextureUsage.COPY_DST|GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.RENDER_ATTACHMENT|(this.videoSnapshot?GPUTextureUsage.STORAGE_BINDING:0)),frame:null,external:null,serial:-1,epoch:-1,refs:0});
   this.output=this.texture(width,height,'rgba8unorm',null,'IFRNet reconstructed RGB',GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.STORAGE_BINDING|GPUTextureUsage.COPY_SRC);
+  }
+  if(!this.lazyBridge)await this.ensureBridge(signal);
+  this.check(signal);await this.drain(true,true);this.check(signal);
+ }
+ async ensureBridge(signal=null){
+  if(this.stage&&this.context)return;
+  const width=this.sourceW,height=this.sourceH;
+  this.diagnostics.bridgeBuilds++;
   this.reserve(width*height*4);this.canvasBytes=width*height*4;this.memoryBytes+=this.canvasBytes;
   if(typeof OffscreenCanvas==='undefined')throw new Error('A GPU-backed OffscreenCanvas is unavailable for IFRNet presentation.');
   this.stage=new OffscreenCanvas(width,height);this.context=this.stage.getContext('webgpu');
@@ -291,7 +325,6 @@ class Runtime {
    this.blitGroup=this.device.createBindGroup({layout:this.blit.getBindGroupLayout(0),entries:[{binding:0,resource:this.output.createView()}]});
   }
   this.check(signal);
-  await this.drain(true,true);this.check(signal);
  }
  resize(width,height,profile='balanced',signal=null){
   const dimensions=S.dimensions(width,height,profile);this.reset();this.diagnostics.resizes++;
@@ -392,12 +425,12 @@ class Runtime {
  queuePresentation(input,width,height,config,locks=[]){
   try{if(!this.compositor.render(input,width,height,config)){for(const lock of locks)lock.release();return false;}}
   catch(error){this.holdPresentation(locks);throw error;}
-  this.holdPresentation(locks);return true;
+  this.holdPresentation(locks,this.compositor.lastRenderFence);return true;
  }
- holdPresentation(locks){
+ holdPresentation(locks,completion=null){
   // Track the queue directly: an errored compositor can reject whenIdle
   // before commands that still read these immutable frames have drained.
-  let fence;try{fence=this.waitForCompletion();}catch(error){fence=Promise.reject(error);}
+  let fence;try{fence=completion||this.waitForCompletion();}catch(error){fence=Promise.reject(error);}
   const pending=Promise.resolve(fence).finally(()=>{for(const lock of locks)lock.release();this.presentationJobs.delete(pending);});
   this.presentationJobs.add(pending);pending.catch(()=>{});return true;
  }
@@ -583,6 +616,7 @@ class Runtime {
    // Epoch/source validity and resource ownership still wait for this fence.
    return this.continueRun(epoch,job,!job.published);
   }
+  if(!this.stage)await this.ensureBridge();
   const batch=await this.batch();if(!this.continueRun(epoch,job))return false;
   // Obtain and consume the canvas texture in this same synchronous task.
   const current=this.context.getCurrentTexture();
@@ -672,7 +706,7 @@ class Runtime {
  }
  render(prev,curr,target,width,height,debug='off'){
   if(this.destroyed||this.lost||this.busy||this.resizing)return false;this.check();const result=this.lastResult;
-  if(!result||result.epoch!==this.epoch||result.prevGL!==prev||result.currGL!==curr||result.canvas!==this.stage||width!==result.width||height!==result.height)return false;
+  if(!result?.canvas||result.epoch!==this.epoch||result.prevGL!==prev||result.currGL!==curr||result.canvas!==this.stage||width!==result.width||height!==result.height)return false;
   if(result.valid&&!result.valid())return false;
   if(debugValue(debug)!==result.debug)throw new Error('IFRNet debug view changed after inference; a new pair must be estimated with the requested debug view.');
   const gl=this.gl;gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,target);
@@ -689,7 +723,7 @@ class Runtime {
    try{this.context?.unconfigure();}catch{}
    for(const source of this.sources)this.closeSource(source);
    for(const resource of [...this.resources.keys()])this.release(resource);
-   this.memoryBytes=0;this.canvasBytes=0;this.sourceBytes=0;this.sources=[];this.shapes.clear();this.pipelines.clear();this.layers.clear();this.state=null;this.stage=null;this.context=null;
+   this.spareRing=null;this.memoryBytes=0;this.canvasBytes=0;this.sourceBytes=0;this.sources=[];this.shapes.clear();this.pipelines.clear();this.layers.clear();this.state=null;this.stage=null;this.context=null;
    this.enc=null;this.dec=null;this.swap=null;this.model=null;this.blit=null;this.blitGroup=null;this.uniformSlots=[];this.inFlight=[];
    if(this.lease){this.lease.release();this.lease=null;}else if(this.ownsDevice)this.device.destroy();
   })();return this.disposeTask;

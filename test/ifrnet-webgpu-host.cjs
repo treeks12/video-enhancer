@@ -231,6 +231,18 @@ async function withPerformanceClock(run){
  assert.ok(device.allocations.every(resource=>resource.dead));assert.equal(engine.memoryBytes,0);
 
  const frames=[];global.VideoFrame=class {constructor(source,options){this.token=source.token;this.imageId=source.imageId??source.token;this.timestamp=options.timestamp;this.closed=false;this.closeListeners=[];frames.push(this);}close(){assert.equal(this.closed,false,'a VideoFrame closes exactly once');this.closed=true;for(const listener of this.closeListeners)listener();}};
+ device=mock({external:true});
+ engine=await Runtime.create(gl,new Uint8Array(),64,32,'balanced',0,null,{captureMode:'snapshot',lazyBridge:true});
+ const ringA=engine.sources,outputA=engine.output;
+ assert.ok(!engine.stage);assert.equal(engine.diagnostics.bridgeBuilds,0);
+ ringA[0].serial=77;ringA[0].epoch=engine.epoch;
+ await engine.resize(128,64);const ringB=engine.sources;
+ await engine.resize(64,32);assert.equal(engine.sources,ringA);assert.equal(engine.output,outputA);
+ assert.equal(engine.diagnostics.ringHits,1);assert.equal(ringA[0].serial,-1);
+ assert.equal(engine.diagnostics.bridgeBuilds,0);assert.ok(!engine.stage);
+ engine.discardSpare();assert.ok(ringB.every(s=>s.texture.dead));assert.ok(!outputA.dead);
+ await engine.ensureBridge();assert.equal(engine.diagnostics.bridgeBuilds,1);assert.ok(engine.stage);
+ await engine.destroy();assert.ok(device.allocations.every(resource=>resource.dead));
  device=mock({external:true});engine=await Runtime.create(gl,new Uint8Array(),64,32);
  assert.equal(engine.captureMode,'external');assert.ok(engine.sources.every(source=>source.texture===null));assert.equal(engine.sourceBytes,64*32*4*4);
  assert.equal(device.samplers.length,1);assert.equal(engine.imageSampler,device.samplers[0]);

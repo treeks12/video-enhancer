@@ -47,6 +47,7 @@ const suites = [
   "test/ifrnet-device.cjs",
   "test/ifrnet-api-fallback.cjs",
   "test/ifrnet-decode.cjs",
+  "test/ifrnet-bundled-client.cjs",
   "test/ifrnet-host.cjs",
   "test/ifrnet-channel-block.cjs",
   "test/ifrnet-wgsl.cjs",

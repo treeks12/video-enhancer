@@ -142,9 +142,14 @@ const root = path.resolve(__dirname, '..');
       applySettings({ ...settings, interaction: 'smooth' });
       suspendOverlayForInteraction();
     });
-    assert.equal(await page.evaluate(() => canvas.style.visibility), 'hidden');
+    assert.equal(await page.evaluate(() => canvas.style.visibility), 'visible');
+    await page.evaluate(() => {
+      const field = document.createElement('input');document.body.append(field);field.focus();
+    });
+    await page.keyboard.press('Space');
+    assert.equal(await page.evaluate(() => canvas.style.visibility), 'visible');
     await page.waitForFunction(() => !scrolling && status === 'ok' && canvas.style.visibility === 'visible');
-    console.log('PASS: scrolling exposes native video instead of a frozen overlay');
+    console.log('PASS: scroll and typing preserve the active overlay');
 
     await page.evaluate(() => {
       const upload = gl.texSubImage2D.bind(gl);
@@ -183,6 +188,18 @@ const root = path.resolve(__dirname, '..');
     await page.waitForFunction(() => status === 'ok' && canvas.style.visibility === 'visible');
     console.log('PASS: stalled frame counters expose native video and recover with FI disabled');
     assert.equal(await page.evaluate(() => gl.getError()), 0);
+    await page.evaluate(() => { video.pause(); });
+    await page.waitForFunction(() => rafId === null && fiDisplayRaf === null);
+    await page.evaluate(() => {
+      window.lostSurface = canvas;
+      window.loss = gl.getExtension('WEBGL_lose_context');
+      loss.loseContext();
+    });
+    await page.waitForFunction(() => status === 'context-lost' && !canRender() && canvas.style.visibility === 'hidden');
+    await page.evaluate(() => loss.restoreContext());
+    await page.waitForFunction(() => canvas !== lostSurface && status === 'ok' && canvas.style.visibility === 'visible');
+    assert.equal(await page.evaluate(() => gl.getError()),0);
+    console.log('PASS: context loss restores a paused image without an active animation loop');
     assert.deepEqual(errors, []);
   } finally {
     if (browser) await browser.close();

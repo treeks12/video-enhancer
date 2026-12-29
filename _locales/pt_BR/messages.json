@@ -1,0 +1,8 @@
+{
+  "extensionName": {
+    "message": "Video Enhancer"
+  },
+  "extensionDescription": {
+    "message": "Até 2× mais quadros e vídeos mais nítidos com interpolação local na GPU, FSR1, RAVU-lite e RCAS."
+  }
+}
