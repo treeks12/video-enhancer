@@ -574,7 +574,7 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>) {
 `;
  return {code,bindings,config:0};
 }
-function operation(op,{externalSource=false,tiled=true,compact=false,generic=false,storageTiles=false,genericStorage=false,stagedStorage=false,filteredSources=false,genericConcat=false,genericFlow=false}={}){
+function operation(op,{screenMotion=false,externalSource=false,tiled=true,compact=false,generic=false,storageTiles=false,genericStorage=false,stagedStorage=false,filteredSources=false,genericConcat=false,genericFlow=false}={}){
  const {type,out:o,inputs:ins}=op;
  if(type==='warp'&&genericFlow&&genericWarpEligible(op))return genericWarpShader(op);
  if(type==='refine'&&genericFlow&&genericRefineEligible(op))return genericRefineShader();
@@ -644,7 +644,13 @@ function operation(op,{externalSource=false,tiled=true,compact=false,generic=fal
   bindings.push(binding(sourceBinding,'source',externalSource?'external-texture':sourceFiltered?'filterable-texture':'texture'));
   if(usesSampler)bindings.push(binding(samplerBinding,'imageSampler','sampler'));
   body+=`if(any(vec2<u32>(p)>=u.activeSize)) { textureStore(output,q,vec4<f32>(0.0)); return; }
- let v=sourceB((vec2<f32>(p)+vec2<f32>(0.5))/vec2<f32>(u.activeSize)).rgb;
+ ${screenMotion?`// Four bilinear taps cover the 4:1 footprint instead of just its centre.
+ let center=(vec2<f32>(p)+vec2<f32>(0.5))/vec2<f32>(u.activeSize);
+ var v:vec3<f32>;
+ if(all(u.outputSize>=3u*u.activeSize)){
+  let d=0.25/vec2<f32>(u.activeSize);
+  v=0.25*(sourceB(center-d).rgb+sourceB(center+d).rgb+sourceB(center+vec2<f32>(-d.x,d.y)).rgb+sourceB(center+vec2<f32>(d.x,-d.y)).rgb);
+ }else{v=sourceB(center).rgb;}`:`let v=sourceB((vec2<f32>(p)+vec2<f32>(0.5))/vec2<f32>(u.activeSize)).rgb;`}
  color=vec4<f32>(v-vec3<f32>(0.5),0.0);`;
  }else throw new Error('Unknown fixed graph operation: '+type);
  bindings.push(binding(next,'output','storage-texture','rgba16float'));
@@ -664,15 +670,199 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>) {
 `;
  return {code,bindings,...(type==='conv'?{tiled:false}:{}),...(config===undefined?{}:{config})};
 }
-function synth(flow,raw,{externalSource=false,filteredSources=false}={}){
+// Sparse bidirectional matching on the original RGB snapshots. Axis-aligned
+// movement covers scrolling text and tickers. Equal costs have zero confidence,
+// so repeating patterns and blank tiles cannot authorize a new displacement.
+// Each tile samples an overlapping 104x104 footprint with a jittered 8x8 grid.
+// The host increases tile spacing as needed to cap the number of workgroups.
+function screenMotion(){
+ const code=UNIFORMS+`
+@group(0) @binding(1) var prev:texture_2d<f32>;
+@group(0) @binding(2) var curr:texture_2d<f32>;
+@group(0) @binding(3) var<storage,read_write> motion:array<vec2<f32>>;
+var<workgroup> A:array<vec3<f32>,64>;
+var<workgroup> B:array<vec3<f32>,64>;
+var<workgroup> coords:array<vec2<i32>,64>;
+var<workgroup> costs:array<f32,256>;
+var<workgroup> density:f32;
+var<workgroup> features:array<vec2<f32>,64>;
+fn diff(a:vec3<f32>,b:vec3<f32>)->f32{
+ let d=abs(a-b);
+ return min(0.25,max(d.x,max(d.y,d.z)));
+}
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) tile:vec3<u32>,@builtin(local_invocation_index) lane:u32){
+ let size=vec2<i32>(u.outputSize);
+ let span=i32(u.size.x);
+ {
+  let offset=vec2<i32>(i32((lane%8u)*13u+(lane*7u)%11u)-20,i32((lane/8u)*13u+(lane*17u)%13u)-20);
+  // Keep both ends of the search inside the image where possible. A
+  // clamped row otherwise makes a repeated line near the edge win.
+  let border=clamp((size-32)/2,vec2<i32>(0),vec2<i32>(64));
+  let p=clamp(vec2<i32>(tile.xy)*span+offset*(span/64),border,size-1-border);
+  coords[lane]=p;A[lane]=textureLoad(prev,p,0).rgb;B[lane]=textureLoad(curr,p,0).rgb;
+  // Narrow, high-contrast strokes can move independently from most of
+  // the tile. Give them a vote in both directions, including dark on light.
+  let offsetX=vec2<i32>(2,0);
+  let hi=min(size-1,p+offsetX);let lo=max(vec2<i32>(0),p-offsetX);
+  let ca=abs(A[lane]-textureLoad(prev,hi,0).rgb)+abs(A[lane]-textureLoad(prev,lo,0).rgb);
+  let cb=abs(B[lane]-textureLoad(curr,hi,0).rgb)+abs(B[lane]-textureLoad(curr,lo,0).rgb);
+  features[lane]=vec2<f32>(0.055)+4.5*smoothstep(vec2<f32>(0.72),vec2<f32>(1.48),vec2<f32>(length(ca),length(cb)));
+ }
+ workgroupBarrier();
+ // Retain the unweighted cost on tiles without distinct strokes. Otherwise
+ // even a clean pan can lose its minimum to a flat, low-weight response.
+ if(lane==0u){
+  var weight=0.0;
+  for(var j=0u;j<64u;j++){weight+=features[j].x+features[j].y;}
+  density=weight/128.0;
+ }
+ workgroupBarrier();
+ features[lane]=mix(vec2<f32>(1.0),features[lane],smoothstep(0.063,0.099,density));
+ workgroupBarrier();
+ // Indices 0..127 are vertical, 128..255 horizontal. Each axis spans
+ // -64..63 source pixels. Only one of the two zero displacements may win.
+ for(var i=lane;i<256u;i+=64u){
+  let amount=i32(i%128u)-64;
+  let delta=select(vec2<i32>(0,amount),vec2<i32>(amount,0),i>=128u);
+  var cost=0.0;
+  for(var j=0u;j<64u;j++){
+   let p=coords[j];
+   let c=textureLoad(curr,clamp(p+delta,vec2<i32>(0),size-1),0).rgb;
+   let a=textureLoad(prev,clamp(p-delta,vec2<i32>(0),size-1),0).rgb;
+   cost+=diff(A[j],c)*features[j].x+diff(B[j],a)*features[j].y;
+  }
+  costs[i]=cost/128.0;
+ }
+ workgroupBarrier();
+ if(lane==0u){
+  var best=64u;
+  var next=1.0;
+  for(var i=0u;i<256u;i++){
+   if(i==64u||i==192u){continue;}
+   if(costs[i]<costs[best]){next=costs[best];best=i;}else{next=min(next,costs[i]);}
+  }
+  let low=costs[best];
+  // A moving background can raise every cost. Require a sharper minimum there.
+  let confidence=(1.0-smoothstep(0.14,0.23,low))*smoothstep(0.001+0.012*low,0.007+0.045*low,next-low);
+  motion[tile.y*u.size.y+tile.x]=vec2<f32>(f32(best)-64.0,confidence);
+ }
+}
+`;
+ return {label:'screen motion',code,bindings:[binding(0,'uniforms','uniform'),binding(1,'prev','texture'),binding(2,'curr','texture'),binding(3,'motion','storage-buffer')]};
+}
+
+// Resolve ambiguous repeating text once per tile, not once per output pixel.
+// The first half of the buffer is immutable for this dispatch. Synthesis reads
+// only the resolved second half. Dispatch order provides the GPU dependency.
+function resolveMotion(){
+ const code=UNIFORMS+`
+@group(0) @binding(1) var<storage,read_write> motion:array<vec2<f32>>;
+@compute @workgroup_size(8,8)
+fn main(@builtin(global_invocation_id) gid:vec3<u32>){
+ let tile=gid.xy;
+ let grid=(u.outputSize+u.size.x-1u)/u.size.x;
+ if(any(tile>=grid)){return;}
+ let index=tile.y*grid.x+tile.x;
+ var localMotion=motion[index];
+ var supported=false;
+ if(localMotion.y<0.85){
+  let lt=motion[tile.y*grid.x+max(1u,tile.x)-1u];
+  let rt=motion[tile.y*grid.x+min(tile.x+1u,grid.x-1u)];
+  let up=motion[(max(1u,tile.y)-1u)*grid.x+tile.x];
+  let dn=motion[min(tile.y+1u,grid.y-1u)*grid.x+tile.x];
+  if(lt.x==rt.x&&min(lt.y,rt.y)>localMotion.y){localMotion=vec2<f32>(lt.x,min(lt.y,rt.y));}
+  if(up.x==dn.x&&min(up.y,dn.y)>localMotion.y){localMotion=vec2<f32>(up.x,min(up.y,dn.y));}
+ }
+ // Repeated lines admit multiple equally good offsets. Find a majority
+ // candidate, then verify the majority among reliable neighbours on the
+ // same axis. A horizontal pan must not outvote a vertical line of text.
+ if(localMotion.y<0.6){
+  let lo=max(vec2<i32>(0),vec2<i32>(tile)-vec2<i32>(7,1));
+  let hi=min(vec2<i32>(grid),vec2<i32>(tile)+vec2<i32>(8,2));
+  var vote=0.0;
+  var balance=0i;
+  for(var passIndex=0;passIndex<2;passIndex++){
+   balance=0;
+   for(var y=lo.y;y<hi.y;y++){
+    for(var x=lo.x;x<hi.x;x++){
+     let item=motion[u32(y)*grid.x+u32(x)];
+     if(item.y<0.6||((item.x>=64.0)!=(localMotion.x>=64.0)&&item.x!=0.0)){continue;}
+     if(passIndex==0&&balance==0){vote=item.x;}
+     balance+=select(-1,1,item.x==vote);
+    }
+   }
+   if(balance<2){break;}
+  }
+  if(balance>=2){localMotion=vec2<f32>(vote,1.0);supported=true;}
+ }
+ // A unique but isolated match can be an alias of a fast/diagonal stroke.
+ // Larger shifts need either the strip majority or local corroboration.
+ let distance=abs(select(localMotion.x,localMotion.x-128.0,localMotion.x>=64.0));
+ if(!supported&&localMotion.y>0.0&&distance>2.0){
+  var matches=0u;
+  let lo=max(vec2<i32>(0),vec2<i32>(tile)-1);
+  let hi=min(vec2<i32>(grid),vec2<i32>(tile)+2);
+  for(var y=lo.y;y<hi.y;y++){
+   for(var x=lo.x;x<hi.x;x++){
+    let candidate=motion[u32(y)*grid.x+u32(x)];
+    if(candidate.y>0.2&&(candidate.x>=64.0)==(localMotion.x>=64.0)&&abs(candidate.x-localMotion.x)<1.5){matches++;}
+   }
+  }
+  if(matches<3u){localMotion.y=0.0;}
+ }
+ motion[grid.x*grid.y+index]=localMotion;
+}
+`;
+ return {label:'screen motion consensus',code,bindings:[binding(0,'uniforms','uniform'),binding(1,'motion','storage-buffer')]};
+}
+
+const SCREEN_RECONSTRUCTION=`
+ let grid=(u.outputSize+u.size.x-1u)/u.size.x;
+ let tile=atlas/u.size.x;
+ let localMotion=motion[grid.x*grid.y+tile.y*grid.x+tile.x];
+ // Preserve a stationary detail only when both endpoints and their
+ // neighbourhood agree. Matching blank pixels may hide moving strokes.
+ let centerA=prevB(uv).rgb; let centerB=currB(uv).rgb;
+ let delta=abs(centerA-centerB);
+ let centerDiff=max(delta.x,max(delta.y,delta.z));
+ if (centerDiff < 0.12) {
+  let d=vec2<f32>(1.5)/vec2<f32>(u.outputSize);
+  let e=vec2<f32>(d.x,-d.y);
+  let a0=prevB(uv-d).rgb; let a1=prevB(uv+d).rgb; let a2=prevB(uv-e).rgb; let a3=prevB(uv+e).rgb;
+  let neighbors=abs(a0-currB(uv-d).rgb)+abs(a1-currB(uv+d).rgb)+abs(a2-currB(uv-e).rgb)+abs(a3-currB(uv+e).rgb);
+  let error=max(centerDiff,0.25*max(neighbors.x,max(neighbors.y,neighbors.z)));
+  let detail=length(abs(a0-centerA)+abs(a1-centerA)+abs(a2-centerA)+abs(a3-centerA));
+  let still=(1.0-smoothstep(0.015,0.12,error))*max(smoothstep(0.07,0.35,detail),1.0-smoothstep(0.6,1.8,length(f)));
+  // A smooth pixel matching at both ends might be empty space between
+  // moving glyphs. Never let it punch a hole in a strong neural prediction.
+  let outlier=length(v-0.5*(centerA+centerB));
+  let weight=select(1.0-smoothstep(0.08,0.3,outlier),1.0,localMotion.y>0.0);
+  v=mix(v,mix(centerA,centerB,u.phase),still*weight);
+ }
+ // Reject pixels that disagree after alignment at the requested phase.
+ if(localMotion.y>0.0){
+  let delta=select(vec2<f32>(0.0,localMotion.x),vec2<f32>(localMotion.x-128.0,0.0),localMotion.x>=64.0);
+  let dv=delta/vec2<f32>(u.outputSize);
+  let a0=prevB(uv-u.phase*dv).rgb;let b0=currB(uv+(1.0-u.phase)*dv).rgb;
+  let err=abs(a0-b0);
+  // Anti-aliased edges can retain different background colours at the
+  // two endpoints. Reject large mismatches, such as a newly exposed edge.
+  let agree=1.0-smoothstep(0.32,0.55,max(err.x,max(err.y,err.z)));
+  v=mix(v,mix(a0,b0,u.phase),localMotion.y*agree);
+ }`;
+function synth(flow,raw,{externalSource=false,filteredSources=false,screenMotion=false}={}){
+ if(screenMotion&&(externalSource||!filteredSources))throw new Error('Screen motion needs filtered RGB snapshots.');
  const sourceFiltered=filteredSources&&!externalSource,usesSampler=externalSource||sourceFiltered;
  const imageKind=externalSource?'external-texture':sourceFiltered?'filterable-texture':'texture',outputBinding=usesSampler?6:5;
  const bindings=[binding(0,'uniforms','uniform'),binding(1,'flow','texture'),binding(2,'raw','texture'),binding(3,'prev',imageKind),binding(4,'curr',imageKind)];
  if(usesSampler)bindings.push(binding(5,'imageSampler','sampler'));
  bindings.push(binding(outputBinding,'output','storage-texture','rgba8unorm'));
+ if(screenMotion)bindings.push(binding(outputBinding+1,'motion','storage-buffer'));
  const sampler=usesSampler?{name:'imageSampler',binding:5}:null;
  const code=UNIFORMS+reader(flow,'flow',1,'B')+reader(raw,'raw',2,'B')+imageReader('prev',3,externalSource,sampler,sourceFiltered)+imageReader('curr',4,externalSource,sampler?{...sampler,declare:false}:null,sourceFiltered)+`
 @group(0) @binding(${outputBinding}) var output: texture_storage_2d<rgba8unorm,write>;
+${screenMotion?`@group(0) @binding(${outputBinding+1}) var<storage,read_write> motion:array<vec2<f32>>;`:''}
 fn finite(v:vec4<f32>) -> bool { return all((bitcast<vec4<u32>>(v)&vec4<u32>(0x7f800000u))!=vec4<u32>(0x7f800000u)); }
 @compute @workgroup_size(8,8)
 fn main(@builtin(global_invocation_id) gid:vec3<u32>) {
@@ -686,6 +876,8 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>) {
  let mask=clamp(r.x,0.0,1.0);
  let a=uv+f.xy/vec2<f32>(u.activeSize); let b=uv+f.zw/vec2<f32>(u.activeSize);
  var v=prevB(clamp(a,vec2<f32>(0.0),vec2<f32>(1.0))).rgb*mask+currB(clamp(b,vec2<f32>(0.0),vec2<f32>(1.0))).rgb*(1.0-mask)+r.yzw;
+ ${screenMotion?`if(u.debug==0u){${SCREEN_RECONSTRUCTION}
+ }`:''}
  if(u.debug==1u) { v=vec3<f32>(clamp(vec2<f32>(0.5)+f.xy/24.0,vec2<f32>(0.0),vec2<f32>(1.0)),0.5); }
  if(u.debug==2u) { v=vec3<f32>(mask); }
  if(u.debug==3u) { v=clamp(vec3<f32>(0.5)+r.yzw*4.0,vec3<f32>(0.0),vec3<f32>(1.0)); }
@@ -737,6 +929,6 @@ fn main(@builtin(workgroup_id) wid:vec3<u32>,
 `;
  return {code,bindings};
 }
-const api={UNIFORMS,reader,imageReader,operation,synth,stats};
+const api={UNIFORMS,reader,imageReader,operation,synth,screenMotion,resolveMotion,stats};
 root.VENeuralWebGPUShaders=api;root.VENeuralWGSL=api;if(typeof module!=='undefined')module.exports=api;
 })(globalThis);

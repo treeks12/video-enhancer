@@ -1,11 +1,7 @@
-Major update — compare the picture and tune motion for each site
+Clearer text in motion and smoother scrolling
 
-- Drag the divider in the new popup to compare the original video with Light or Detail upscaling. The preview uses a small still from the current video and stays on your device.
-- Save different settings for each site, or keep one setup across tabs. The power button remembers your last image mode.
-- See source and enhanced frame rates together. Open settings for frame gaps, interpolation timing and a local diagnostic export.
-- Get more consistent fine detail with corrected RAVU-lite reconstruction in WebGL and WebGPU.
-- Switch between portrait, square and landscape videos with less GPU setup. IFRNet-S stays loaded and reuses compatible buffers within its memory budget.
-- Keep effects visible while typing or scrolling in Smooth mode. Paused videos recover their image after a graphics context reset.
-- Use the controls in English or Brazilian Portuguese.
+- Keep chat messages, captions and scoreboards easier to read during frame interpolation. IFRNet-S now checks fine detail in the original video frames and follows horizontal and vertical motion separately on WebGPU.
+- Start interpolating sooner when scrolling through short videos in Firefox. Each new video measures its own frame rate, including when the next clip changes size or speed.
+- Recover automatically if a new player stops reporting frame progress.
 
-IFRNet-S is included. No extra setup or new permissions are required. Interpolation depends on GPU headroom and display refresh rate, and a brief pause can still occur during startup.
+No new permissions or downloads are required. Very fast or diagonal motion can still distort text.

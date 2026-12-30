@@ -1049,6 +1049,13 @@ function recordVideoFrame(now, metadata) {
         if (samples.length > 24) samples.shift();
         // Fit progress over several source frames. Short fixed windows alias
         // 24 fps against 60 Hz and alternate between false 20/26.7 fps clocks.
+        // A new feed item has no inherited FPS. Bootstrap its own period
+        // from contiguous decoded frames before the longer fit is available.
+        if (!lastVideoFrameDurationMs && samples.length >= 4) {
+          const first = samples.at(-4);
+          const duration = (now - first.time) / 3;
+          if (total === first.total + 3 && duration >= 1 && duration <= 250) lastVideoFrameDurationMs = duration;
+        }
         if (samples.length >= 8 && now - samples[0].time >= 200) {
           let sx = 0, sy = 0, sxx = 0, sxy = 0;
           for (const sample of samples) {
@@ -1259,7 +1266,7 @@ function fiWarmGpu() {
         if (generation !== fiGpuGeneration || controller.signal.aborted || !gl) return null;
         let engine = null;
         if (!fiWebGpuFailure && typeof VENeuralWebGPU !== "undefined" && globalThis.navigator?.gpu) {
-          try { engine = await VENeuralWebGPU.create(gl, bytes, width, height, profile, 0, controller.signal, {captureMode:"snapshot",lazyBridge:true,filteredSources:true,genericConcat:true,genericFlow:true,stagedStorage:true}); }
+          try { engine = await VENeuralWebGPU.create(gl, bytes, width, height, profile, 0, controller.signal, {captureMode:"snapshot",lazyBridge:true,filteredSources:true,screenMotion:true,genericConcat:true,genericFlow:true,stagedStorage:true}); }
           catch (error) {
             if (controller.signal.aborted || error.name === "AbortError") throw error;
             if (generation === fiGpuGeneration) fiWebGpuFailure = String(error.message || error);
@@ -3384,6 +3391,7 @@ function sparseVideoCallbacks(now, metadata) {
   const advanced = metadata.presentedFrames - probe.presented;
   const sparse = probe.callbacks >= 4 && now - probe.start >= 100 && advanced > (probe.callbacks - 1) * 1.15 &&
     decoded >= advanced * .9 && dropped >= 0 && dropped <= decoded * .1;
+  probe.confirmed = sparse;
   if (!sparse && now - probe.start > 500) health.sparse = null;
   return sparse || irregular;
 }
@@ -3399,6 +3407,7 @@ function onFrame(now, metadata, callbackVideo = null, callbackSession = 0) {
   const switchClock = sparseVideoCallbacks(now, metadata);
   const freshFrame = recordVideoFrame(now, metadata);
   if (switchClock) {
+    if (videoCallbackHealth?.sparse?.confirmed) sparseCallbacksUntil = performance.now() + 60000;
     const duration = lastVideoFrameDurationMs;
     const quality = currentVideo.getVideoPlaybackQuality();
     resetVideoFrameHistory();
@@ -3427,13 +3436,21 @@ function onFrame(now, metadata, callbackVideo = null, callbackSession = 0) {
     schedule();
     return;
   }
+  const stalled = !freshFrame && !currentVideo.paused && !currentVideo.ended && lastFreshFrameTime !== null &&
+    now - lastFreshFrameTime > Math.max(500, lastVideoFrameDurationMs * 4);
+  // A new player may expose a playback counter that never advances.
+  // Re-probe native delivery before arming this frame's next callback.
+  if (stalled && useAnimationFallback && sparseCallbacksUntil && typeof currentVideo.requestVideoFrameCallback === "function") {
+    sparseCallbacksUntil = 0;
+    useAnimationFallback = false;
+    resetVideoFrameHistory();
+  }
   schedule();
   if (freshFrame) activeFeedSession?.stats?.add("received");
   if (freshFrame) draw({ newVideoFrame: true, videoMetadata: metadata, frameTime: now });
   if (freshFrame) {
     lastFreshFrameTime = now;
-  } else if (!currentVideo.paused && !currentVideo.ended && lastFreshFrameTime !== null &&
-      now - lastFreshFrameTime > Math.max(500, lastVideoFrameDurationMs * 4)) {
+  } else if (stalled) {
     // rAF can keep firing even when the decoder stops delivering new frames.
     status = "buffering";
     resetFiPairState();
@@ -3570,6 +3587,15 @@ function handleVisibilityChange() {
 // Discovery observes viewport candidates independently from the current
 // player's visibility/geometry observer. A scroll uses only this shortlist.
 const candidateIndex = {observer:null, tracked:new Set(), visible:new Set(), scrolling:false};
+// A feed can replace the player every few hundred milliseconds. Reuse
+// evidence about sparse callbacks briefly, never the previous video's rate,
+// counters, frames or deadlines. A stalled rVFC watchdog alone is not evidence.
+let sparseCallbacksUntil = 0;
+function reuseDisplayClock(video) {
+  if (!settings.fiInfra || document.hidden || performance.now() >= sparseCallbacksUntil) return false;
+  const quality = video?.getVideoPlaybackQuality?.();
+  return Number.isFinite(quality?.totalVideoFrames) && Number.isFinite(quality?.droppedVideoFrames);
+}
 function feedCandidates() {
   const index = candidateIndex;
   if (index.observer && index.scrolling) {
@@ -3660,7 +3686,7 @@ function handleVideoReset(event) {
   });
   resetFiPairState();
   resetVideoFrameHistory();
-  useAnimationFallback = false;
+  useAnimationFallback = reuseDisplayClock(currentVideo);
   if (event.type === "emptied" || event.type === "loadedmetadata" || event.type === "resize") {
     blockedVideo = null;
     textureWidth = 0;
@@ -3827,7 +3853,7 @@ function rescan() {
     }
     currentVideo = next;
     blockedVideo = null;
-    useAnimationFallback = false;
+    useAnimationFallback = reuseDisplayClock(next);
     status = "idle";
     textureWidth = 0;
     textureHeight = 0;
@@ -3895,6 +3921,7 @@ function applySettings(value) {
   if (previous.mode === "ravu" && settings.mode !== "ravu") invalidateRavuRetry();
 
   if (settings.mode === "off") {
+    sparseCallbacksUntil = 0;
     detachDiscoveryListeners();
     deactivateRenderer();
     return;

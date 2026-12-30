@@ -113,6 +113,19 @@ vm.runInContext(`
 `, fallbackHarness.context);
 assert.deepEqual(Array.from(fallbackHarness.context.fallbackFresh), [true, false, true]);
 vm.runInContext(`
+  globalThis.prime = (period, totals) => {
+    resetMetricWindow(0); animationFrameClock = null;
+    lastVideoFrameDurationMs = 0; lastPlaybackTotal = null;
+    totals.forEach((value,i) => { playbackTotal = value; recordVideoFrame(i*period,null); });
+    return lastVideoFrameDurationMs;
+  };
+`, fallbackHarness.context);
+for(const fps of [24,30,60]){
+  close(fallbackHarness.context.prime(1000/fps,[100,101,102,103]),1000/fps,'each new source estimates its own initial rate');
+}
+assert.equal(fallbackHarness.context.prime(16,[100,101,103,104]),0,'missed frames cannot prime a new clock');
+assert.equal(fallbackHarness.context.prime(16,[100,101,101,102]),0,'repeated refreshes are not new source frames');
+vm.runInContext(`
   globalThis.measureFallback = (fps, rate) => {
     resetMetricWindow(0); animationFrameClock = null;
     lastPlaybackDropped = lastPlaybackTotal = lastVideoCallbackTime = null;
@@ -157,6 +170,32 @@ for (const [fps, hz] of [[24, 60], [24, 165], [30, 60], [60, 165]]) {
   assert.ok(Math.max(...periods) - Math.min(...periods) < .2, 'a stable source cannot oscillate between incompatible FI deadlines');
 }
 
+// A new player can report finite counters yet never advance them. Exercise
+// the actual callback so the next request uses native delivery immediately.
+{
+  const start = contentSource.indexOf('function onFrame(');
+  const end = contentSource.indexOf('function frameSchedulerKind(', start);
+  assert.ok(start >= 0 && end > start);
+  const clock = vm.createContext({
+    document: {body: {contains: () => true}, hidden: false},
+    currentVideo: {paused:false, ended:false, requestVideoFrameCallback(){}},
+    stopped:false, frameWatchdog:null, rafId:1, scheduledKind:'animation',
+    isCurrentFeedSession:()=>true, fiObserveDisplayLead(){}, sparseVideoCallbacks:()=>false,
+    recordVideoFrame:()=>false, fiResumeGap:false, publishMetrics(){},
+    lastFreshFrameTime:50, lastVideoFrameDurationMs:16, useAnimationFallback:true,
+    sparseCallbacksUntil:1000, resetVideoFrameHistory(){clock.lastFreshFrameTime=null;},
+    resetFiPairState(){}, updateCanvasVisibility(){}, scheduled:[],
+    schedule(){clock.scheduled.push(clock.useAnimationFallback);}
+  });
+  vm.runInContext(contentSource.slice(start,end),clock);
+  clock.onFrame(530,null);
+  assert.deepEqual(clock.scheduled,[true],'a short decoder pause keeps the current clock');
+  clock.onFrame(560,null);
+  assert.deepEqual(clock.scheduled,[true,false],'a stalled counter re-probes native delivery before scheduling');
+  assert.equal(clock.sparseCallbacksUntil,0);
+  assert.equal(clock.status,'buffering');
+}
+
 const callbackHarness = loadFunctions(contentSource, ['sparseVideoCallbacks'], `
   let useAnimationFallback = false, videoCallbackHealth = null;
   const settings = { fiInfra: true }, document = { hidden: false };
@@ -186,6 +225,7 @@ for (let i = 1; i <= 10; i++) assert.equal(callback.frame(i * 1000 / 60, i, i), 
 callback.reset();
 for (let i = 1; i < 4; i++) assert.equal(callback.frame(i * 40, i * 2, i * 2), false, 'isolated gaps cannot switch clocks');
 assert.equal(callback.frame(160, 8, 8), true, 'sustained sparse callbacks with healthy decoder progress recover through rAF');
+assert.equal(vm.runInContext('videoCallbackHealth.sparse.confirmed',callback),true,'only confirmed decoder progress can carry across feed items');
 callback.sticky();assert.equal(callback.frame(200, 10, 10), false, 'the recovered session stays on its selected clock');
 callback.reset();
 for (let i = 1; i <= 10; i++) assert.equal(callback.frame(i * 40, i * 2, i * 2, i), false, 'decoder drops are not a callback capability failure');

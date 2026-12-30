@@ -328,6 +328,13 @@ for(const op of a.ops.slice(1)){
  assert.ok(filteredOption.bindings.filter(x=>x.name==='weights'||x.name.startsWith('s')).every(x=>x.kind==='texture'));
 }
 const composition=S.synth(a.flow,a.raw);contract(composition);
+const screen=S.screenMotion();contract(screen);contract(S.resolveMotion());
+assert.deepEqual(screen.bindings.map(b=>b.name),['uniforms','prev','curr','motion']);
+const protectedOutput=S.synth(a.flow,a.raw,{filteredSources:true,screenMotion:true});contract(protectedOutput);
+assert.equal(protectedOutput.bindings.at(-1).name,'motion');
+assert.equal(protectedOutput.bindings.at(-1).kind,'storage-buffer');
+assert.throws(()=>S.synth(a.flow,a.raw,{externalSource:true,screenMotion:true}),/RGB snapshots/);
+assert.doesNotMatch(composition.code,/localMotion/,'unfiltered reference retains its old contract');
 assert.equal(composition.code,S.synth(b.flow,b.raw).code);
 assert.deepEqual(composition.bindings.map(x=>x.name),['uniforms','flow','raw','prev','curr','output']);
 assert.equal(composition.bindings.at(-1).format,'rgba8unorm');

@@ -388,6 +388,19 @@ third.readyState = 4;
 mockDocument.dispatch('playing', third);
 flushRaf();
 assert.equal(context.currentVideo, third, 'a newly ready playing neighbour triggers selection');
+// Reuse only a measured scheduler preference. A neighbour can have a
+// different decoder, cadence or counter implementation.
+const counted={getVideoPlaybackQuality:()=>({totalVideoFrames:18,droppedVideoFrames:0})};
+assert.equal(context.reuseDisplayClock(counted),false);
+vm.runInContext('sparseCallbacksUntil = 1200',context);
+assert.equal(context.reuseDisplayClock(counted),true);
+assert.equal(context.reuseDisplayClock({}),false);
+assert.equal(context.reuseDisplayClock({getVideoPlaybackQuality:()=>({totalVideoFrames:NaN})}),false);
+context.settings.fiInfra=false;
+assert.equal(context.reuseDisplayClock(counted),false);
+context.settings.fiInfra=true;
+context.performance.now=()=>1200;
+assert.equal(context.reuseDisplayClock(counted),false,'a later visit re-probes native delivery');
 context.detachDiscoveryListeners();
 for (const type of ['play', 'playing', 'pause', 'ended'])
   assert.equal(documentListeners.get(type)?.size, 0, `disabling removes ${type} discovery listeners`);

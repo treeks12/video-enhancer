@@ -233,6 +233,7 @@ async function withPerformanceClock(run){
  const frames=[];global.VideoFrame=class {constructor(source,options){this.token=source.token;this.imageId=source.imageId??source.token;this.timestamp=options.timestamp;this.closed=false;this.closeListeners=[];frames.push(this);}close(){assert.equal(this.closed,false,'a VideoFrame closes exactly once');this.closed=true;for(const listener of this.closeListeners)listener();}};
  device=mock({external:true});
  engine=await Runtime.create(gl,new Uint8Array(),64,32,'balanced',0,null,{captureMode:'snapshot',lazyBridge:true});
+ assert.ok(!engine.motion,'unfiltered snapshots do not allocate motion storage');
  const ringA=engine.sources,outputA=engine.output;
  assert.ok(!engine.stage);assert.equal(engine.diagnostics.bridgeBuilds,0);
  ringA[0].serial=77;ringA[0].epoch=engine.epoch;
@@ -242,6 +243,34 @@ async function withPerformanceClock(run){
  assert.equal(engine.diagnostics.bridgeBuilds,0);assert.ok(!engine.stage);
  engine.discardSpare();assert.ok(ringB.every(s=>s.texture.dead));assert.ok(!outputA.dead);
  await engine.ensureBridge();assert.equal(engine.diagnostics.bridgeBuilds,1);assert.ok(engine.stage);
+ await engine.destroy();assert.ok(device.allocations.every(resource=>resource.dead));
+ device=mock({external:true});
+ engine=await Runtime.create(gl,new Uint8Array(),64,32,'balanced',0,null,
+  {captureMode:'snapshot',lazyBridge:true,filteredSources:true,screenMotion:true});
+ const gridBuffer=engine.motion;
+ assert.equal(gridBuffer.size,2*32*32*8);
+ const pairs=()=>device.submissions.flatMap(command=>command.stages).filter(stage=>stage.pipeline===engine.motionPipeline.pipeline);
+ for(const [width,height,span] of [[64,32,64],[193,107,64],[2050,134,128],[64,32,64]]){
+  await engine.resize(width,height);
+  const columns=Math.ceil(width/span),rows=Math.ceil(height/span);
+  assert.deepEqual(engine.motionGrid,[span,columns,rows]);
+  assert.equal(engine.motion,gridBuffer,'one bounded buffer survives shape eviction');
+  // Seed GPU-owned inputs directly. This mock only handles compute
+  // passes with dynamic uniforms, unlike the external upload pass.
+  for(let i=0;i<2;i++)Object.assign(engine.sources[i],{serial:i,epoch:engine.epoch});
+  const before=pairs().length;
+  assert.ok((await engine.estimate(prev,curr,1,.35)).valid);
+  assert.equal(pairs().length,before+1,'each pair refreshes its own motion grid');
+  assert.deepEqual(pairs().at(-1).dims,[columns,rows,1]);
+  assert.deepEqual(pairs().at(-1).logicalSize,[span,columns]);
+  const stages=device.submissions.flatMap(command=>command.stages);
+  const resolve=stages.findLast(stage=>stage.pipeline===engine.resolvePipeline.pipeline);
+  assert.deepEqual(resolve.dims,[Math.ceil(columns/8),Math.ceil(rows/8),1]);
+  assert.ok(stages.indexOf(resolve)>stages.indexOf(pairs().at(-1)),'motion votes follow the current pair');
+  assert.ok(stages.at(-1).pipeline===engine.state.synth.pipeline,'synthesis follows the matching pass');
+  assert.ok((await engine.estimate(prev,curr,1,.5,{debug:'flow'})).valid);
+  assert.equal(pairs().length,before+1,'raw flow debug mode skips matching');
+ }
  await engine.destroy();assert.ok(device.allocations.every(resource=>resource.dead));
  device=mock({external:true});engine=await Runtime.create(gl,new Uint8Array(),64,32);
  assert.equal(engine.captureMode,'external');assert.ok(engine.sources.every(source=>source.texture===null));assert.equal(engine.sourceBytes,64*32*4*4);

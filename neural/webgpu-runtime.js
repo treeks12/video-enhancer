@@ -57,7 +57,8 @@ class Runtime {
   // Snapshot presentation normally stays on the device. Keep at most one
   // drained size beside the live ring. Both count against the same limit.
   this.spareRing=null;this.lazyBridge=options.lazyBridge===true;
-  this.shaderOptions={externalSource:this.externalSource,compact:options.compact===true||options.generic===true,
+  this.shaderOptions={externalSource:this.externalSource,
+   screenMotion:this.videoSnapshot&&options.filteredSources===true&&options.screenMotion===true,compact:options.compact===true||options.generic===true,
    tiled:options.storageTiles===true||options.tiled!==false&&options.generic!==true,generic:options.generic===true,genericStorage:options.genericStorage===true,stagedStorage:options.stagedStorage===true,storageTiles:options.storageTiles===true,filteredSources:options.filteredSources===true,genericConcat:options.genericConcat===true,genericFlow:options.genericFlow===true};this.sourceBytes=0;
   this.sourceW=width;this.sourceH=height;this.dimensions=dimensions;this.busy=false;this.destroyed=false;this.lost=false;
   this.epoch=0;this.lastSerial=-1;this.lastSlot=0;this.lastRun=null;this.lastResult=null;
@@ -79,6 +80,9 @@ class Runtime {
     buffer:this.buffer(this.uniformStride*UNIFORM_SLOTS,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST,'IFRNet tile uniforms '+i),
     data:new ArrayBuffer(this.uniformStride*UNIFORM_SLOTS),pending:null,
    }));
+   // Raw and resolved (shift, confidence) per tile. Both grids are overwritten in
+   // full for each admitted pair, in the same queue as synthesis.
+   if(this.shaderOptions.screenMotion)this.motion=this.buffer(2*32*32*8,GPUBufferUsage.STORAGE,'IFRNet screen motion');
    this.scene=this.buffer(16,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC,'IFRNet scene statistics');
    this.sceneRead=this.buffer(16,GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST,'IFRNet 16-byte statistics readback');
   }catch(error){for(const resource of [...this.resources.keys()])this.release(resource);throw error;}
@@ -186,6 +190,8 @@ class Runtime {
   const used=new Set(building?.programs||[]);for(const state of this.shapes.values())for(const code of state.programs)used.add(code);
   if(this.statsPipeline)used.add(this.statsPipeline.code);
   if(this.capturePipeline)used.add(this.capturePipeline.code);
+  if(this.motionPipeline)used.add(this.motionPipeline.code);
+  if(this.resolvePipeline)used.add(this.resolvePipeline.code);
   for(const code of this.pipelines.keys())if(!used.has(code))this.pipelines.delete(code);
  }
  async pipeline(descriptor,state=null,signal=null){
@@ -266,6 +272,8 @@ class Runtime {
    state.dec=G.decoder(this.model,state.enc[0].features,state.enc[1].features,max);await this.attach(state.dec.graph,state,signal);
    state.swap=new Map();for(let i=0;i<4;i++){state.swap.set(state.enc[0].features[i],state.enc[1].features[i]);state.swap.set(state.enc[1].features[i],state.enc[0].features[i]);}
    state.synth=await this.pipeline(W.synth(state.dec.flow,state.dec.raw,this.shaderOptions),state,signal);
+   if(this.motion&&!this.motionPipeline)this.motionPipeline=await this.pipeline(W.screenMotion(),null,signal);
+   if(this.motion&&!this.resolvePipeline)this.resolvePipeline=await this.pipeline(W.resolveMotion(),null,signal);
    if(!this.statsPipeline)this.statsPipeline=await this.pipeline(W.stats(this.shaderOptions),null,signal);
    this.check(signal);this.shapes.set(key,state);this.activate(state,dimensions);this.diagnostics.shapeBuilds++;this.trimPipelines();
   }catch(error){this.dropShape(state);this.trimPipelines();throw error;}finally{this.preparing=null;}
@@ -291,6 +299,10 @@ class Runtime {
   if(this.canvasBytes){this.memoryBytes-=this.canvasBytes;this.canvasBytes=0;}
   this.context?.unconfigure();this.context=null;this.stage=null;this.blitGroup=null;
   this.sourceW=width;this.sourceH=height;
+  if(this.motion){
+   const span=64*Math.ceil(Math.max(width,height)/2048);
+   this.motionGrid=[span,Math.ceil(width/span),Math.ceil(height/span)];
+  }
   if(hit){
    this.sources=hit.sources;this.output=hit.output;this.diagnostics.ringHits++;
   }else{
@@ -602,7 +614,7 @@ class Runtime {
    if(!this.continueRun(epoch,job))return false;
    const h=Math.min(rows,this.sourceH-y),waiting=now(),batch=await this.batch();taskStart+=now()-waiting;
    if(!this.continueRun(epoch,job))return false;
-   this.encode(batch,this.state.synth,{flow:G.baseOf(this.dec.flow).texture,raw:G.baseOf(this.dec.raw).texture,prev:this.sourceResource(prev),curr:this.sourceResource(curr),output:this.output},{x:0,y,w:this.sourceW,h},phase,debug,[this.dec.flow.w,this.dec.flow.h]);
+   this.encode(batch,this.state.synth,{motion:this.motion,flow:G.baseOf(this.dec.flow).texture,raw:G.baseOf(this.dec.raw).texture,prev:this.sourceResource(prev),curr:this.sourceResource(curr),output:this.output},{x:0,y,w:this.sourceW,h},phase,debug,this.motionGrid||[this.dec.flow.w,this.dec.flow.h]);
    this.submit(batch);y+=h;if(!this.continueRun(epoch,job))return false;
    if(y<this.sourceH&&now()-taskStart>=TARGET_MS){const yielded=now();await yieldTask();job.taskYieldMs+=now()-yielded;job.taskYields++;taskStart=now();}
   }
@@ -657,6 +669,14 @@ class Runtime {
    const batch=await this.batch();if(!this.continueRun(epoch,job))return null;
    if(!reuse){const op=this.enc[prevSlot].graph.ops[0];this.encode(batch,op.program,this.resourcesFor(op,this.sourceResource(previous)),{x:0,y:0,w:op.out.tw,h:op.out.th},phase,0,[op.out.w,op.out.h]);}
    {const op=this.enc[currSlot].graph.ops[0];this.encode(batch,op.program,this.resourcesFor(op,this.sourceResource(current)),{x:0,y:0,w:op.out.tw,h:op.out.th},phase,0,[op.out.w,op.out.h]);}
+   if(this.motionPipeline&&!debug){
+    const [,cols,rows]=this.motionGrid;
+    // encode converts an 8x8 pixel region to a workgroup grid. Each group
+    // in this kernel instead evaluates a complete source-resolution tile.
+    this.encode(batch,this.motionPipeline,{prev:previous.texture,curr:current.texture,motion:this.motion},
+     {x:0,y:0,w:cols*8,h:rows*8},phase,0,this.motionGrid);
+    this.encode(batch,this.resolvePipeline,{motion:this.motion},{x:0,y:0,w:cols,h:rows},phase,0,this.motionGrid);
+   }
    this.encode(batch,this.statsPipeline,{prev:this.sourceResource(previous),curr:this.sourceResource(current),output:this.scene},{x:0,y:0,w:1,h:1},phase,0,[16,16],true);
    batch.pass.end();batch.pass=null;batch.encoder.copyBufferToBuffer(this.scene,0,this.sceneRead,0,16);
    this.submit(batch);submitMs=now()-start;

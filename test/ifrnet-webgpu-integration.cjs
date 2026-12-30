@@ -67,6 +67,60 @@ async function integration(captureModes=['rgba','external'],kernelOptions={}){
  }
  function check(condition,message){if(!condition){failures.push(message);console.log('integration '+JSON.stringify({label:message,passed:false}));}}
  function glError(label){const error=gl.getError();if(error!==gl.NO_ERROR)throw new Error(label+': WebGL error '+error);}
+ // Keep the pure neural port checks above. The shipping snapshot path also
+ // refines screen motion and must be compared with an independent midpoint.
+ async function checkScreenMotion(){
+  const width=960,height=544,stride=width*4;
+  const engine=await VENeuralWebGPU.create(gl,new Uint8Array(bytes),width,height,'balanced',0,null,
+   {captureMode:'snapshot',lazyBridge:true,filteredSources:true,screenMotion:true,genericConcat:true,genericFlow:true,stagedStorage:true});
+  const readback=engine.device.createBuffer({size:stride*height,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
+  function screen(dx,dy,pan=null){
+   const surface=document.createElement('canvas');surface.width=width;surface.height=height;
+   Object.defineProperties(surface,{videoWidth:{value:width},videoHeight:{value:height},currentTime:{value:0}});
+   const ctx=surface.getContext('2d',{willReadFrequently:true});
+   ctx.fillStyle='#171d29';ctx.fillRect(0,0,width,height);
+   if(pan!==null){
+    // A second, unrelated motion must not erase the letters, even when most
+    // of the samples fall on the background rather than on a glyph.
+    for(let i=-1;i<28;i++){
+     ctx.fillStyle=['#516679','#452036','#174355','#516943','#815747'][Math.abs(i)%5];
+     ctx.fillRect(39*i+pan,0,33,height);
+    }
+   }
+   ctx.translate(dx,dy);ctx.font='bold 20px Arial';
+   for(let i=-1;i<17;i++){
+    ctx.fillStyle=['#f8ac30','#4bd5f0','#bbe741'][Math.abs(i)%3];
+    ctx.fillText('Channel '+(i+10),28,40+i*37);
+    ctx.fillStyle='#fff';ctx.fillText('A moving line of small text on a contrasting background. '+(i*13),170,40+i*37);
+   }
+   return {surface,pixels:ctx.getImageData(0,0,width,height).data};
+  }
+  try{
+   for(const [dx,dy,phase,pan=null] of [[0,0,.5],[0,-24,.5],[0,20,.35],[16,0,.75],[0,-18,.5,20],[0,0,.5,20]]){
+    const a=screen(0,0,pan===null?null:0),b=screen(dx,dy,pan),truth=screen(dx*phase,dy*phase,pan===null?null:pan*phase);
+    engine.reset();
+    if(!engine.captureFrame(a.surface,0)||!engine.captureFrame(b.surface,1))throw new Error('Snapshot capture failed');
+    if(!(await engine.estimate(null,null,1,phase))?.valid)throw new Error('Screen prediction unavailable');
+    const enc=engine.device.createCommandEncoder();
+    enc.copyTextureToBuffer({texture:engine.output},{buffer:readback,bytesPerRow:stride},[width,height]);
+    engine.device.queue.submit([enc.finish()]);await readback.mapAsync(GPUMapMode.READ);
+    const prediction=new Uint8Array(readback.getMappedRange()).slice();readback.unmap();
+    let error=0,repeat=0,count=0,ink=0,inkError=0;
+    for(let y=48;y<height-48;y++)for(let x=48;x<width-48;x++){
+     const i=(y*width+x)*4;
+     if(truth.pixels[i+1]>245){ink++;inkError+=Math.abs(prediction[i+1]-truth.pixels[i+1]);}
+     for(let j=i;j<i+3;j++){
+      error+=Math.abs(prediction[j]-truth.pixels[j]);repeat+=Math.abs(a.pixels[j]-truth.pixels[j]);count++;
+     }
+    }
+    // A good background can hide missing letters in the overall mean.
+    const preservesText=ink>1000&&inkError/ink<28;
+    const passed=preservesText&&(pan!==null?error/count<20:(dx||dy)?repeat>0&&error<repeat*.4:error/count<.5);
+    const row={label:'snapshot/screen-motion',dx,dy,phase,pan,inkError:inkError/ink,meanError:error/count,repeatError:repeat/count,passed};
+    results.push(row);console.log('integration '+JSON.stringify(row));check(passed,JSON.stringify(row));engine.check();
+   }
+  }finally{readback.destroy();await engine.destroy();}
+ }
  let reference=null;
  try{
   // Each engine receives an independent binary copy. The production decoder
@@ -148,6 +202,7 @@ async function integration(captureModes=['rgba','external'],kernelOptions={}){
     if(warm)await warm.destroy();if(fresh)await fresh.destroy();for(const tex of textures)gl.deleteTexture(tex);
    }
   }
+  await checkScreenMotion();
   if(gpuErrors.length)failures.push('uncaptured GPU errors: '+JSON.stringify(gpuErrors));
   return {fixture:'Pinned bundled trained IFRNet-S; smooth moving RGB canvas fixtures; whole shipping WebGPU vs fresh WebGL graph and fresh WebGPU host',
    interpretation:'Trained-model port/interop/reuse regression only; no claim about arbitrary-video interpolation quality or playback performance',
